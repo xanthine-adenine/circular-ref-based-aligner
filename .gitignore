@@ -25,3 +25,8 @@ rustc-ice-*.txt
 
 # Misc
 docs/
+
+
+# Added by cargo
+
+/target
