@@ -1,0 +1,183 @@
+use circular_ref_based_aligner::{
+    Library, Mapper, Model, Orientation, Outcome, Record, Settings, Strand,
+};
+
+const SCORE: Model = Model {
+    match_score: 2,
+    mismatch_score: -3,
+    gap_open: 5,
+    gap_extend: 1,
+    min_score: 7,
+};
+
+fn read(s: &str) -> Record {
+    Record::new("pair", s, None).unwrap()
+}
+
+fn library() -> Library {
+    Library {
+        orientations: vec![Orientation::FR, Orientation::RF],
+        min_length: 8,
+        max_length: 8,
+        min_mate_score: 6,
+        min_pair_score: 14,
+        rescue_score: 8,
+    }
+}
+
+fn options() -> Settings {
+    Settings {
+        k: 4,
+        radius: 0,
+        band: 1,
+        max_band: 1,
+        max_cells: 300,
+        ..Settings::default()
+    }
+}
+
+#[test]
+fn rescue_uses_the_anchor_when_exhaustive_fallback_is_too_expensive() {
+    let mut bases = b"ACGCTTGAAGTC".to_vec();
+    for rotation in 0..bases.len() {
+        let mapper = Mapper::new(
+            vec![Record::new("r", bases.clone(), None).unwrap()],
+            options(),
+            None,
+        )
+        .unwrap();
+        let mut worker = mapper.worker(&SCORE);
+        for (a, b, missing, orientation) in [
+            ("ACGC", "TCA", 1, Orientation::FR),
+            ("TCAA", "ACG", 1, Orientation::RF),
+            ("TCA", "ACGC", 0, Orientation::RF),
+            ("ACG", "TCAA", 0, Orientation::FR),
+        ] {
+            let result = worker
+                .map_pair(&read(a), &read(b), &library(), |_, _| 0)
+                .unwrap();
+            assert_eq!(result.pairs.len(), 1);
+            let pair = &result.pairs[0];
+            assert_eq!(pair.score, 14);
+            assert_eq!(pair.orientation, orientation);
+            assert!(pair.rescued);
+            let mate = &result.reads[missing];
+            assert_eq!(mate.outcome, Outcome::Accepted);
+            assert!(mate.stats.rescue_attempted);
+            assert!(!result.reads[1 - missing].stats.rescue_attempted);
+            let hit = &mate.placements[0];
+            assert!(hit.rescued);
+            let start = if hit.strand == Strand::Forward { 0 } else { 5 };
+            assert_eq!((hit.start + rotation) % bases.len(), start);
+        }
+        bases.rotate_left(1);
+    }
+}
+
+#[test]
+fn failed_exhaustive_fallback_leaves_budget_for_rescue() {
+    let references = vec![
+        Record::new("short", "NNNN", None).unwrap(),
+        read("ACGCTTGAAGTC"),
+    ];
+    let mapper = Mapper::new(references, options(), None).unwrap();
+    let result = mapper
+        .worker(&SCORE)
+        .map_pair(&read("ACGC"), &read("TCA"), &library(), |_, _| 0)
+        .unwrap();
+    assert!(result.pairs[0].rescued);
+    assert_eq!(result.reads[1].stats.cells, 176);
+}
+
+#[test]
+fn directed_length_and_bonus_agree_in_both_modes() {
+    for exhaustive in [true, false] {
+        let mapper = Mapper::new(
+            vec![read("CTTGAAGTCACG")],
+            Settings {
+                exhaustive,
+                max_cells: 10_000,
+                ..options()
+            },
+            None,
+        )
+        .unwrap();
+        let mut worker = mapper.worker(&SCORE);
+        let lib = Library {
+            min_length: 1,
+            max_length: 20,
+            min_mate_score: 8,
+            ..library()
+        };
+        let (a, b) = (read("ACGC"), read("TCAA"));
+        let tied = worker.map_pair(&a, &b, &lib, |_, _| 0).unwrap();
+        assert_eq!(
+            tied.pairs
+                .iter()
+                .map(|p| p.fragment_length)
+                .collect::<Vec<_>>(),
+            [8, 20]
+        );
+        assert!(tied.pairs.iter().all(|p| p.tied && p.score == 16));
+        let best = worker
+            .map_pair(&a, &b, &lib, |d, _| if d == 20 { 4 } else { 0 })
+            .unwrap();
+        assert_eq!(best.pairs.len(), 1);
+        assert_eq!(
+            (best.pairs[0].score, best.pairs[0].fragment_length),
+            (20, 20)
+        );
+        let failed = worker
+            .map_pair(
+                &a,
+                &b,
+                &Library {
+                    min_pair_score: 17,
+                    ..lib
+                },
+                |_, _| 0,
+            )
+            .unwrap();
+        assert!(failed.pairs.is_empty());
+        assert!(failed.reads.iter().all(|r| r.outcome == Outcome::Accepted));
+    }
+}
+
+#[test]
+fn pair_can_prefer_an_individually_lower_scoring_hit() {
+    let mapper = Mapper::new(
+        vec![read("ACGCTTGAAGTCACGATTGA")],
+        Settings {
+            exhaustive: true,
+            ..Settings::default()
+        },
+        None,
+    )
+    .unwrap();
+    let lib = Library {
+        min_mate_score: 3,
+        min_pair_score: 10,
+        ..library()
+    };
+    let result = mapper
+        .worker(&SCORE)
+        .map_pair(&read("ACGC"), &read("TCAA"), &lib, |_, _| 0)
+        .unwrap();
+    assert_eq!(result.pairs[0].score, 16);
+    let lib = Library {
+        min_length: 9,
+        max_length: 9,
+        ..lib
+    };
+    let result = mapper
+        .worker(&SCORE)
+        .map_pair(&read("ACGC"), &read("TCAA"), &lib, |_, _| 0)
+        .unwrap();
+    assert!(!result.pairs.is_empty());
+    assert!(
+        result
+            .reads
+            .iter()
+            .any(|r| r.placements.iter().any(|p| p.rank > 1))
+    );
+}

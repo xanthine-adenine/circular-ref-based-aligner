@@ -1,2 +1,76 @@
 # circular-ref-based-aligner
-A tool for aligning short reads to circular reference sequences.
+
+Align complete short reads to either strand of circular reference sequences. A placement can cross the FASTA origin. Circularity is a modeling assumption, and a crossing alone cannot establish physical closure or replication.
+
+## Quick start
+
+Build with stable Rust supporting edition 2024. This example maps a read that starts two bases before the end of a circle.
+
+```sh
+cargo build --release --locked
+printf '>circle\nACGCTTGAAGTC\n' > reference.fa
+printf '>origin\nTCACGC\n' > reads.fa
+target/release/circular-ref-based-aligner -r reference.fa \
+    --single demo reads.fa -k 4 --min-score 12
+```
+
+The forward placement has start 10, span 6, CIGAR `6M` and score 12. Use `--help` for all options.
+
+## Inputs
+
+Supply a FASTA reference and one or more named datasets. Repeat options to share the reference index across datasets.
+
+```sh
+target/release/circular-ref-based-aligner -r reference.fa --index reference.idx \
+    --single singletons singletons.fq \
+    --paired sample_a r1.fq r2.fq \
+    --interleaved sample_b pairs.fq \
+    --fragment 150 400 --orientations FR,RF \
+    --min-score 100 --threads 4 --batch-size 64 > results.jsonl
+```
+
+- Reads may be plain FASTA or Phred+33 FASTQ, including multiline records. Use `-` for one input stream. IDs are the first whitespace-delimited tokens.
+- Paired records must have matching names. The parser checks optional `/1` and `/2` suffixes and mate numbers in Illumina headers. After a mismatch, premature end or malformed record, the program reports the dataset and one-based record number, stops that dataset, continues the others and exits with failure.
+- Sequences must be nonempty. Bases are uppercased and U becomes T. IUPAC ambiguity is preserved. Reference IDs must be unique, and distinct IDs can share a sequence.
+- An optional `--index` cache records the format version, base encoding, seed length and digest of normalized references in input order. Changing scores reuses it. A stale or damaged recognized index is rebuilt.
+
+## Search and scoring
+
+The default search votes with exact, unambiguous 11-base seeds on both strands. Every circular reference start is indexed once when its seed is unambiguous. A radius of 2 groups nearby votes, counting each read offset once. The top 8 candidate starts and all cutoff ties advance to verification. A seed can be excluded with `--max-frequency`.
+
+Verification uses affine gaps with free reference ends. The initial band half-width is 4 and widens to at most 16 when an optimal path touches the edge. Require `radius <= band <= max-band`. The default reference span limit is one revolution per reference. Set `--max-span` to an absolute number of reference bases to allow more or less.
+
+The built-in model scores exact A/C/G/T matches +2 and all other substitutions −3. A gap of length `n` costs `5 + (n - 1)`. The default single-read minimum score is 1. **These settings are provisional.** Set the threshold for the read lengths and model in use.
+
+`--exhaustive` skips the index and scores every strand, start and attainable nonempty span. Use it on small inputs to check sensitivity. Reads shorter than the seed length or without an unambiguous seed also try exhaustive search. A valid seed with no matching occurrence has a separate outcome. The default `--max-cells` budget is 10 million dynamic programming slots per read, including retries and rescue. The budget excludes traceback, seed lookup and mate combinations. A search exceeding its budget discards partial results to avoid breaking ties by coordinate.
+
+## Pairs
+
+Without `--fragment`, mates are reported independently under one pair ID. With an inclusive length range, the mapper scores compatible placements on the same reference, including overlapping reads and lengths longer than one revolution. The two orientation letters describe the strands of mates 1 and 2. For FR and FF the directed interval runs from mate 1's start to mate 2's exclusive end. For RF and RR it runs from mate 2's start to mate 1's exclusive end. FR and RF are enabled by default.
+
+The CLI adds the mate scores with a zero fragment bonus. The default mate minimum is the single-read minimum. The joint minimum defaults to twice the mate minimum and the rescue threshold defaults to the mate minimum. If there is no compatible placement, an eligible anchor can trigger one seed-free search of its mate's allowed intervals. All highest-scoring qualifying pairs survive. Otherwise each read uses its single-read threshold.
+
+## JSON Lines output
+
+The first line describes the run, inputs, normalized reference and index SHA-256 digests, scoring model, search limits and library settings. Each subsequent line groups one read or pair, in input order within its dataset.
+
+- `dataset`, one-based `ordinal`, `pair_id` and the IDs in `reads` identify the source records.
+- `placements` use zero-based forward-reference starts on both strands. The unwrapped exclusive end is `start + span`. CIGAR uses `M` for aligned bases, `I` for inserted read bases and `D` for deleted reference bases. Reverse-strand CIGAR follows the reverse-complemented read.
+- `rank` is one-based, equal scores share a rank, and `next_score` gives the next lower score when available. Joint selection can retain a lower-ranked placement. Each entry in `pairs` uses zero-based `first` and `second` indices into the respective mate's reported placements.
+- `outcome` distinguishes `accepted`, `below_threshold`, `no_seed_match`, `unseedable`, `all_matches_excluded` and `work_limit_reached`. Check `stats` for excluded seeds, pruned candidates, occurrences, verified windows, band contact, fallback, work limits and rescue.
+
+Scores are raw integers. Seed lookup, pruning and banding can miss an optimum. An unsuccessful search leaves target presence unresolved.
+
+## Rust API and checks
+
+`Mapper::new` constructs an immutable reference set. Each thread can call `mapper.worker(&model)` with a `Scoring` implementation and reuse that worker for `map` and `map_pair`. A `Site` carries the oriented query, read offset, forward reference and wrapped position. Insertions use the reference boundary and deletions use the read boundary. Gap costs are positive. Qualities are numeric Phred values. Models requiring them can override `requires_qualities`. The pair API accepts a function of fragment length and orientation for the joint score bonus.
+
+```sh
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo run --release --example evaluate -- recall --count 100 -k 11
+cargo run --release --example evaluate -- single --count 5000
+cargo run --release --example evaluate -- paired --count 2500
+```
+
+The deterministic example compares short synthetic reads with exhaustive alignment on a 61-base circle. The throughput modes use one worker, a 1,000-base circle and reads around 100 bases long. They include read generation and omit file I/O. Compare seed lengths on representative data before using these measurements to tune a run.
