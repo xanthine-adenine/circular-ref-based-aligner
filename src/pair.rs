@@ -158,20 +158,6 @@ pub struct PairResult {
 
 type Boundaries = BTreeMap<(usize, Strand, bool), BTreeMap<usize, usize>>;
 
-fn right_starts(ends: &BTreeMap<usize, usize>, len: usize) -> Vec<usize> {
-    let mut spans = vec![0; len];
-    for (&end, &limit) in ends {
-        let start = wrap_sub(end, limit, len);
-        spans[start] = spans[start].max(limit);
-        spans[0] = spans[0].max(limit.saturating_sub(len - start));
-    }
-    // Moving the start one base to the right shortens every active interval by one.
-    for i in 1..len {
-        spans[i] = spans[i].max(spans[i - 1].saturating_sub(1));
-    }
-    spans
-}
-
 impl<M: Scoring> Worker<'_, M> {
     pub fn map_pair(
         &mut self,
@@ -189,11 +175,15 @@ impl<M: Scoring> Worker<'_, M> {
         ];
         let mut decision = library.choose(&searches, &self.mapper.references, &bonus)?;
         if !decision.compatible && !self.mapper.settings.exhaustive {
-            let targets = [0, 1].map(|i| self.rescue_targets(&searches[1 - i], i, library));
+            let targets = [0, 1].map(|i| {
+                if searches[i].can_rescue() {
+                    self.rescue_targets(&searches[1 - i], i, library)
+                } else {
+                    Boundaries::new()
+                }
+            });
             for (i, boundaries) in targets.into_iter().enumerate() {
-                if !boundaries.is_empty()
-                    && !(searches[i].stats.exhaustive && !searches[i].stats.work_limit_reached)
-                {
+                if !boundaries.is_empty() {
                     self.rescue(reads[i], &mut searches[i], boundaries, floors[i])?;
                 }
             }
@@ -294,76 +284,42 @@ impl<M: Scoring> Worker<'_, M> {
             used: search.stats.cells,
             limit: self.mapper.settings.max_cells,
         };
-        let mut hits = Vec::new();
+        let columns = targets
+            .values()
+            .flat_map(|bounds| bounds.values())
+            .try_fold(0usize, |sum, &span| sum.checked_add(span.checked_add(1)?));
+        let available = (budget.limit - budget.used) / (read.bases().len() + 1);
+        if columns.is_none_or(|total| total > available) {
+            search.stats.work_limit_reached = true;
+            return Ok(());
+        }
+
         for ((reference_id, strand, left), boundaries) in targets {
-            let reference = &self.mapper.references[reference_id];
-            let len = reference.bases().len();
             let alignment = Alignment {
                 query: read.oriented(strand),
-                reference,
+                reference: &self.mapper.references[reference_id],
                 reference_id,
                 model: self.model,
             };
-            let starts: Vec<_> = if left {
-                boundaries.iter().map(|(&pos, &cap)| (pos, cap)).collect()
-            } else {
-                right_starts(&boundaries, len)
-                    .into_iter()
-                    .enumerate()
-                    .filter(|&(_, span)| span != 0)
-                    .collect()
-            };
-            let columns = starts.iter().try_fold(0usize, |sum, &(_, span)| {
-                sum.checked_add(span.checked_add(1)?)
-            });
-            let available = (budget.limit - budget.used) / (read.bases().len() + 1);
-            if columns.is_none_or(|total| total > available) {
-                search.stats.work_limit_reached = true;
-                return Ok(());
-            }
-            for (start, span) in starts {
-                alignment.fixed_start(start, span, &mut self.rows, &mut budget, |hit| {
-                    let p = hit.placement;
-                    let end = (p.start + p.span % len) % len;
-                    if (left || boundaries.get(&end).is_some_and(|&cap| p.span <= cap))
-                        && hit.score >= floor
-                    {
-                        hits.push(Hit {
+            for (position, span) in boundaries {
+                let emit = |hit: Hit| {
+                    search.record(
+                        Hit {
                             rescued: true,
                             ..hit
-                        });
-                    }
-                })?;
-            }
-            search.stats.cells = budget.used;
-        }
-        search.hits.extend(hits);
-        search.rank(floor);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn right_starts_match_enumeration_across_multiple_revolutions() {
-        for len in 1..=12 {
-            for cap in 1..=3 * len {
-                for offset in 0..len {
-                    let ends =
-                        BTreeMap::from([(0, cap), (offset, cap / 2 + 1), (len - 1, cap + 2)]);
-                    let mut expected = vec![0; len];
-                    for (&end, &limit) in &ends {
-                        for span in 1..=limit {
-                            let start = wrap_sub(end, span, len);
-                            expected[start] = expected[start].max(span);
-                        }
-                    }
-                    assert_eq!(right_starts(&ends, len), expected);
+                        },
+                        floor,
+                    )
+                };
+                if left {
+                    alignment.fixed_start(position, span, &mut self.rows, &mut budget, emit)?;
+                } else {
+                    alignment.fixed_end(position, span, &mut self.rows, &mut budget, emit)?;
                 }
             }
         }
+        search.stats.cells = budget.used;
+        search.rank(floor);
+        Ok(())
     }
 }

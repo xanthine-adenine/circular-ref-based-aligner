@@ -54,6 +54,37 @@ fn lines(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn no_path_inside_the_band_is_distinct_from_a_rejected_score() {
+    let fixture = Fixture::new("no-path");
+    fixture.write("read.fa", ">read\nACGC\n");
+    let mut args = vec![
+        "--single",
+        "sample",
+        "read.fa",
+        "-k",
+        "4",
+        "--max-span",
+        "1",
+        "--radius",
+        "0",
+        "--band",
+        "1",
+        "--max-band",
+        "1",
+        "--min-score",
+        "-100",
+    ];
+    let banded = fixture.results(&args);
+    let read = &banded[1]["reads"][0];
+    assert_eq!(read["outcome"], "band_limit_reached");
+    assert!(read["best_score"].is_null());
+    assert_eq!(read["stats"]["band_edge"], true);
+    args.push("--exhaustive");
+    let exhaustive = fixture.results(&args);
+    assert_eq!(exhaustive[1]["reads"][0]["best_score"], -5);
+}
+
+#[test]
 fn ordered_batches_independent_of_dataset_order_or_worker_count() {
     let fixture = Fixture::new("order");
     fixture.write("a.fa", ">r1\nACGC\n>r2\nCTTG\n>r3\nTTGA\n>r4\nCTTA\n");

@@ -51,6 +51,7 @@ pub enum Outcome {
     NoSeedMatch,
     Unseedable,
     AllMatchesExcluded,
+    BandLimitReached,
     WorkLimitReached,
 }
 
@@ -163,7 +164,16 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    fn record(&mut self, hit: Hit, floor: i64) {
+    pub fn can_rescue(&self) -> bool {
+        if self.stats.work_limit_reached {
+            // A failed fallback preflight spends nothing. After a partial seeded
+            // search the remaining budget can depend on the order of tied starts.
+            return self.outcome == Outcome::Unseedable && self.stats.cells == 0;
+        }
+        !self.stats.exhaustive
+    }
+
+    pub fn record(&mut self, hit: Hit, floor: i64) {
         if hit.score >= floor {
             self.hits.push(hit);
         } else {
@@ -277,6 +287,9 @@ impl<M: Scoring> Worker<'_, M> {
                     search.stats.windows += 1;
                     search.stats.band_edge |= winners.edge;
                     search.hits.extend(winners.hits);
+                }
+                if search.hits.is_empty() {
+                    search.outcome = Outcome::BandLimitReached;
                 }
                 return Ok(());
             }

@@ -36,6 +36,75 @@ fn options() -> Settings {
     }
 }
 
+fn inward(length: usize, min_score: i64) -> Library {
+    Library {
+        orientations: vec![Orientation::FR],
+        min_length: length,
+        max_length: length,
+        min_mate_score: min_score,
+        min_pair_score: 2 * min_score,
+        rescue_score: min_score,
+    }
+}
+
+#[test]
+fn interrupted_seed_search_cannot_fund_rescue_from_tie_order() {
+    let settings = Settings {
+        k: 2,
+        max_band: 2,
+        max_cells: 28,
+        ..options()
+    };
+    let model = Model {
+        min_score: 1,
+        ..SCORE
+    };
+    let mut bases = b"ACGCTTGAAGTC".to_vec();
+    for _ in 0..bases.len() {
+        let circle = Record::new("r", bases.clone(), None).unwrap();
+        let mapper = Mapper::new(vec![circle], settings, None).unwrap();
+        let result = mapper
+            .worker(&model)
+            .map_pair(&read("CAG"), &read("CTT"), &inward(3, 1), |_, _| 0)
+            .unwrap();
+        let [first, second] = result.reads;
+        assert!(result.pairs.is_empty());
+        assert_eq!(first.outcome, Outcome::WorkLimitReached);
+        assert_eq!(first.best_score, None);
+        assert!(first.stats.cells <= settings.max_cells);
+        assert!(!first.stats.rescue_attempted);
+        assert_eq!(second.placements.len(), 2);
+        bases.rotate_left(1);
+    }
+}
+
+#[test]
+fn completed_rescue_reports_scores_below_the_cutoff() {
+    let mapper = Mapper::new(vec![read("ACGCTTGAAGTC")], options(), None).unwrap();
+    for min_score in [1, 3, 4] {
+        let model = Model { min_score, ..SCORE };
+        let result = mapper
+            .worker(&model)
+            .map_pair(
+                &read("ACGC"),
+                &read("TCCA"),
+                &inward(8, min_score),
+                |_, _| 0,
+            )
+            .unwrap();
+        let mate = &result.reads[1];
+        assert!(mate.stats.rescue_attempted);
+        assert_eq!(mate.best_score, Some(3));
+        if min_score <= 3 {
+            assert_eq!(result.pairs.len(), 1);
+            assert_eq!(mate.placements[0].next_score, Some(1));
+        } else {
+            assert!(result.pairs.is_empty());
+            assert_eq!(mate.outcome, Outcome::BelowThreshold);
+        }
+    }
+}
+
 #[test]
 fn rescue_uses_the_anchor_when_exhaustive_fallback_is_too_expensive() {
     let mut bases = b"ACGCTTGAAGTC".to_vec();
@@ -86,7 +155,64 @@ fn failed_exhaustive_fallback_leaves_budget_for_rescue() {
         .map_pair(&read("ACGC"), &read("TCA"), &library(), |_, _| 0)
         .unwrap();
     assert!(result.pairs[0].rescued);
-    assert_eq!(result.reads[1].stats.cells, 176);
+    assert_eq!(result.reads[1].stats.cells, 4 * 9);
+}
+
+#[test]
+fn either_boundary_needs_only_one_pass_per_fragment() {
+    let circle = format!("ACGC{}", "A".repeat(996));
+    let mapper = Mapper::new(
+        vec![read(&circle)],
+        Settings {
+            k: 4,
+            ..Settings::default()
+        },
+        None,
+    )
+    .unwrap();
+    let mut worker = mapper.worker(&SCORE);
+    let left = format!("{}AA", "AAAN".repeat(37));
+    let right = format!("{}TT", "TTTN".repeat(37));
+    for (a, b, missing) in [("ACGC", right.as_str(), 1), (left.as_str(), "GCGT", 0)] {
+        let result = worker
+            .map_pair(&read(a), &read(b), &inward(400, 7), |_, _| 0)
+            .unwrap();
+        assert!(result.pairs[0].rescued);
+        assert_eq!(result.reads[missing].stats.cells, 151 * 401);
+        assert_eq!(result.reads[missing].best_score, Some(115));
+    }
+}
+
+#[test]
+fn insufficient_budget_discards_all_rescue_scores() {
+    let references = ["a", "b"].map(|id| Record::new(id, "ACGCTTGAAGTC", None).unwrap());
+    let mapper = Mapper::new(
+        references.into(),
+        Settings {
+            max_cells: 89,
+            ..options()
+        },
+        None,
+    )
+    .unwrap();
+    for min_score in [1, 4] {
+        let model = Model { min_score, ..SCORE };
+        let result = mapper
+            .worker(&model)
+            .map_pair(
+                &read("ACGC"),
+                &read("TCCA"),
+                &inward(8, min_score),
+                |_, _| 0,
+            )
+            .unwrap();
+        let mate = &result.reads[1];
+        assert!(result.pairs.is_empty());
+        assert!(mate.stats.work_limit_reached);
+        assert_eq!(mate.stats.cells, 0);
+        assert_eq!(mate.best_score, None);
+        assert_eq!(mate.outcome, Outcome::NoSeedMatch);
+    }
 }
 
 #[test]

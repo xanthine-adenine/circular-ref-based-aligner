@@ -145,6 +145,12 @@ fn choose(source: &Cell, states: &[State], parent: &mut State) -> Option<Path> {
     best
 }
 
+fn gap_cost(model: &impl Scoring, site: Site<'_>, kind: Gap, opening: bool) -> Result<i64> {
+    let cost = model.gap_cost(site, kind, opening);
+    ensure!(cost > 0, "gap costs must be positive");
+    Ok(cost)
+}
+
 fn gap(
     model: &impl Scoring,
     site: Site<'_>,
@@ -159,8 +165,7 @@ fn gap(
     let mut options = [None; 4];
     for from in [Match, state] {
         if let Some(mut path) = source[from as usize] {
-            let cost = model.gap_cost(site, kind, from == Match);
-            ensure!(cost > 0, "gap costs must be positive");
+            let cost = gap_cost(model, site, kind, from == Match)?;
             path.score = path
                 .score
                 .checked_sub(cost)
@@ -205,12 +210,20 @@ struct Endpoint {
     state: State,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Suffix {
+    after_match: Option<i128>,
+    after_insert: Option<i128>,
+    after_delete: Option<i128>,
+}
+
 #[derive(Default)]
 pub(crate) struct Rows {
     previous: Vec<Cell>,
     current: Vec<Cell>,
     parents: Vec<Parents>,
     ends: Vec<Endpoint>,
+    suffixes: Vec<Suffix>,
 }
 
 pub(crate) struct Alignment<'a, M> {
@@ -311,8 +324,7 @@ impl<M: Scoring> Alignment<'_, M> {
                 if let Some(source) = rows.previous.get(above) {
                     let site = self.site(window, i - 1, j);
                     if let Some(mut path) = source[Prefix as usize] {
-                        let cost = self.model.gap_cost(site, Gap::Insert, i == 1);
-                        ensure!(cost > 0, "gap costs must be positive");
+                        let cost = gap_cost(self.model, site, Gap::Insert, i == 1)?;
                         path.score = path
                             .score
                             .checked_sub(cost)
@@ -389,6 +401,77 @@ impl<M: Scoring> Alignment<'_, M> {
         self.pass(window, rows, Some(budget))?;
         for &end in &rows.ends {
             emit(self.hit(window, end));
+        }
+        Ok(())
+    }
+
+    pub fn fixed_end(
+        &self,
+        end: usize,
+        limit: usize,
+        rows: &mut Rows,
+        budget: &mut Budget,
+        mut emit: impl FnMut(Hit),
+    ) -> Result<()> {
+        let m = self.query.read.bases().len();
+        let len = self.reference.bases().len();
+        let columns = limit.checked_add(1).context("window too large")?;
+        budget.charge((m + 1).checked_mul(columns).context("window too large")?)?;
+        let row = &mut rows.suffixes;
+        row.clear();
+        row.resize(columns, Suffix::default());
+        row[0].after_match = Some(0);
+        row[0].after_insert = Some(0);
+
+        // Condition the suffix on the preceding operation so gaps still open at
+        // their forward site. Wide sums avoid overflow from reversing the additions.
+        for offset in (0..m).rev() {
+            let mut diagonal = None;
+            let mut right = None;
+            for (span, cell) in row.iter_mut().enumerate() {
+                let start = wrap_sub(end, span, len);
+                let site = Site {
+                    query: self.query,
+                    offset,
+                    reference: self.reference,
+                    position: start,
+                };
+                let aligned = diagonal.map(|s| s + i128::from(self.model.substitution(site)));
+                diagonal = cell.after_match;
+                let gap = |score: Option<i128>, kind, opening| -> Result<Option<i128>> {
+                    score
+                        .map(|s| {
+                            gap_cost(self.model, site, kind, opening)
+                                .map(|cost| s - i128::from(cost))
+                        })
+                        .transpose()
+                };
+                let open = aligned.max(gap(cell.after_insert, Gap::Insert, true)?);
+                if offset == 0 {
+                    if span > 0
+                        && let Some(score) = open
+                    {
+                        emit(Hit {
+                            placement: Placement {
+                                reference: self.reference_id,
+                                strand: self.query.strand,
+                                start,
+                                span,
+                            },
+                            score: i64::try_from(score).context("alignment score overflow")?,
+                            band: None,
+                            rescued: false,
+                        });
+                    }
+                    continue;
+                }
+                *cell = Suffix {
+                    after_match: open.max(gap(right, Gap::Delete, true)?),
+                    after_insert: aligned.max(gap(cell.after_insert, Gap::Insert, false)?),
+                    after_delete: aligned.max(gap(right, Gap::Delete, false)?),
+                };
+                right = cell.after_delete;
+            }
         }
         Ok(())
     }
@@ -737,6 +820,70 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_ends_recover_every_forward_score_with_site_specific_gaps() {
+        struct Weighted;
+
+        impl Scoring for Weighted {
+            fn substitution(&self, site: Site<'_>) -> i64 {
+                SIMPLE.substitution(site) * i64::from(site.query.quality(site.offset).unwrap())
+            }
+
+            fn gap_cost(&self, site: Site<'_>, gap: Gap, opening: bool) -> i64 {
+                let weight = match (gap, opening) {
+                    (Gap::Insert, true) => 7,
+                    (Gap::Insert, false) => 3,
+                    (Gap::Delete, true) => 5,
+                    (Gap::Delete, false) => 1,
+                };
+                1 + ((site.offset + 3 * site.position) * weight % 11) as i64
+            }
+
+            fn min_score(&self, _: &Record) -> i64 {
+                i64::MIN
+            }
+        }
+
+        let mut rows = Rows::default();
+        for reference in [record("A"), record("CGT"), record("TAAGA")] {
+            let len = reference.bases().len();
+            let limit = 2 * len + 1;
+            for m in 1..=8 {
+                let read =
+                    Record::new("q", &b"CCAGTATC"[..m], Some((1..=m as u8).collect())).unwrap();
+                let mut expected = Vec::new();
+                exhaustive(
+                    std::slice::from_ref(&reference),
+                    &read,
+                    &Weighted,
+                    Some(limit),
+                    &mut rows,
+                    &mut unlimited(),
+                    |h| expected.push((h.placement, h.score)),
+                )
+                .unwrap();
+                let mut actual = Vec::new();
+                for strand in Strand::BOTH {
+                    let alignment = Alignment {
+                        query: read.oriented(strand),
+                        reference: &reference,
+                        reference_id: 0,
+                        model: &Weighted,
+                    };
+                    for end in 0..len {
+                        alignment
+                            .fixed_end(end, limit, &mut rows, &mut unlimited(), |h| {
+                                actual.push((h.placement, h.score))
+                            })
+                            .unwrap();
+                    }
+                }
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "reference={reference:?}, m={m}");
             }
         }
     }

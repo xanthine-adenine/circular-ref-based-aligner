@@ -48,7 +48,9 @@ The built-in model scores exact A/C/G/T matches +2 and all other substitutions â
 
 Without `--fragment`, mates are reported independently under one pair ID. With an inclusive length range, the mapper scores compatible placements on the same reference, including overlapping reads and lengths longer than one revolution. The two orientation letters describe the strands of mates 1 and 2. For FR and FF the directed interval runs from mate 1's start to mate 2's exclusive end. For RF and RR it runs from mate 2's start to mate 1's exclusive end. FR and RF are enabled by default.
 
-The CLI adds the mate scores with a zero fragment bonus. The default mate minimum is the single-read minimum. The joint minimum defaults to twice the mate minimum and the rescue threshold defaults to the mate minimum. If there is no compatible placement, an eligible anchor can trigger one seed-free search of its mate's allowed intervals. The mapper checks the required cells before scoring each group of rescue intervals. If a group cannot fit, it reports a work limit and discards any partial rescue results. All highest-scoring qualifying pairs survive. Otherwise each read uses its single-read threshold.
+The CLI adds the mate scores with a zero fragment bonus. The default mate minimum is the single-read minimum. The joint minimum defaults to twice the mate minimum and the rescue threshold defaults to the mate minimum. All highest-scoring qualifying pairs survive. Otherwise each read uses its single-read threshold.
+
+If there is no compatible placement, an eligible anchor can trigger one seed-free search of its mate's allowed intervals. An interrupted seeded search makes that mate ineligible for rescue because the order of tied candidates can affect its remaining budget. An unseedable mate can still be rescued if exhaustive fallback was too expensive to start. The mapper checks that all rescue intervals fit the remaining budget before scoring any of them. If they exceed it, the mapper flags the work limit and keeps the original search results.
 
 ## JSON Lines output
 
@@ -57,7 +59,7 @@ The first line describes the run, inputs, normalized reference and index SHA-256
 - `dataset`, one-based `ordinal`, `pair_id` and the IDs in `reads` identify the source records.
 - `placements` use zero-based forward-reference starts on both strands. The unwrapped exclusive end is `start + span`. CIGAR uses `M` for aligned bases, `I` for inserted read bases and `D` for deleted reference bases. Reverse-strand CIGAR follows the reverse-complemented read.
 - `rank` is one-based, equal scores share a rank, and `next_score` gives the next lower score when available. Joint selection can retain a lower-ranked placement. Each entry in `pairs` uses zero-based `first` and `second` indices into the respective mate's reported placements.
-- `outcome` distinguishes `accepted`, `below_threshold`, `no_seed_match`, `unseedable`, `all_matches_excluded` and `work_limit_reached`. Check `stats` for excluded seeds, pruned candidates, occurrences, verified windows, band contact, fallback, work limits and rescue.
+- `outcome` distinguishes `accepted`, `below_threshold`, `no_seed_match`, `unseedable`, `all_matches_excluded`, `band_limit_reached` and `work_limit_reached`. A `below_threshold` result includes the best score, even when only rescue found a placement. A `band_limit_reached` result means no complete path fit the final bands and span limit together. Check `stats` for excluded seeds, pruned candidates, occurrences, verified windows, band contact, fallback, work limits and rescue.
 
 Scores are raw integers. Seed lookup, pruning and banding can miss an optimum. An unsuccessful search leaves target presence unresolved.
 
