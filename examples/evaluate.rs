@@ -55,8 +55,16 @@ struct Args {
     max_band: usize,
     #[arg(long)]
     max_frequency: Option<usize>,
+    #[arg(long, default_value_t = Settings::default().max_occurrences)]
+    max_occurrences: usize,
     #[arg(long, default_value_t = Settings::default().max_cells)]
     max_cells: usize,
+    #[arg(long, default_value_t = Settings::default().max_trace_cells)]
+    max_trace_cells: usize,
+    #[arg(long, default_value_t = Settings::default().max_pair_checks)]
+    max_pair_checks: usize,
+    #[arg(long, default_value_t = Settings::default().max_pairs)]
+    max_pairs: usize,
 }
 
 fn circle(len: usize) -> Vec<u8> {
@@ -189,7 +197,11 @@ fn main() -> Result<()> {
         band: args.band,
         max_band: args.max_band,
         max_frequency: args.max_frequency,
+        max_occurrences: args.max_occurrences,
         max_cells: args.max_cells,
+        max_trace_cells: args.max_trace_cells,
+        max_pair_checks: args.max_pair_checks,
+        max_pairs: args.max_pairs,
         ..Settings::default()
     };
     let start = Instant::now();
@@ -269,7 +281,7 @@ fn main() -> Result<()> {
     }
     let elapsed = start.elapsed().as_secs_f64();
     println!(
-        "mode={:?} panel={:?} errors={:?} k={} radius={} candidates={} band={} max_band={} max_frequency={:?} max_cells={} index_build={build:?}",
+        "mode={:?} panel={:?} errors={:?} k={} radius={} candidates={} band={} max_band={} max_frequency={:?} max_occurrences={} max_cells={} max_trace_cells={} max_pair_checks={} max_pairs={} index_build={build:?}",
         args.mode,
         args.panel,
         args.errors,
@@ -279,7 +291,11 @@ fn main() -> Result<()> {
         settings.band,
         settings.max_band,
         settings.max_frequency,
-        settings.max_cells
+        settings.max_occurrences,
+        settings.max_cells,
+        settings.max_trace_cells,
+        settings.max_pair_checks,
+        settings.max_pairs
     );
     if paired {
         println!(

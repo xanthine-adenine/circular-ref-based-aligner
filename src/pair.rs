@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::alignment::{Alignment, Budget, Hit};
 use crate::search::Search;
 use crate::sequence::wrap_sub;
-use crate::{Placement, ReadResult, Record, Scoring, Strand, Worker};
+use crate::{Placement, ReadResult, Record, Scoring, Strand, WorkLimit, Worker};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Orientation {
@@ -52,18 +52,48 @@ impl Library {
         Ok(())
     }
 
+    fn allowed(&self) -> impl Iterator<Item = Orientation> {
+        use Orientation::*;
+        [FR, RF, FF, RR]
+            .into_iter()
+            .filter(|o| self.orientations.contains(o))
+    }
+
+    fn candidate_ends(
+        &self,
+        left: Placement,
+        len: usize,
+        ends: &[(usize, usize, usize)],
+    ) -> impl Iterator<Item = usize> {
+        let low = self.min_length.max(left.span);
+        let start = (left.start + low % len) % len;
+        let stop = start + len.min(self.max_length - low + 1);
+        let boundary = |pos| ends.partition_point(|&(r, end, _)| (r, end) < (left.reference, pos));
+        let first = &ends[boundary(start)..boundary(stop.min(len))];
+        let wrapped = if stop > len {
+            &ends[boundary(0)..boundary(stop - len)]
+        } else {
+            &[]
+        };
+        first.iter().chain(wrapped).map(|&(_, _, index)| index)
+    }
+
     fn lengths(
         &self,
         left: Placement,
         right: Placement,
         len: usize,
-    ) -> impl Iterator<Item = usize> {
+        checks: &mut usize,
+    ) -> Result<impl Iterator<Item = usize>> {
         let min = self.min_length.max(left.span).max(right.span);
-        let end = (right.start + right.span % len) % len;
-        let delta = wrap_sub(end, left.start, len);
-        let first = min.checked_add(wrap_sub(delta, min, len));
-        std::iter::successors(first, move |d| d.checked_add(len))
-            .take_while(|&d| d <= self.max_length)
+        let delta = wrap_sub(right.wrapped_end(len), left.start, len);
+        let first = min
+            .checked_add(wrap_sub(delta, min, len))
+            .filter(|&d| d <= self.max_length);
+        // Charge the comparison even when the right span rules out every length.
+        let cost = first.map_or(1, |d| 1 + (self.max_length - d) / len);
+        *checks = checks.checked_sub(cost).ok_or(WorkLimit::PairChecks)?;
+        Ok(std::iter::successors(first, move |d| d.checked_add(len)).take(cost))
     }
 
     fn choose(
@@ -71,72 +101,94 @@ impl Library {
         searches: &[Search; 2],
         references: &[Record],
         bonus: &impl Fn(usize, Orientation) -> i64,
+        checks: &mut usize,
+        max_pairs: usize,
     ) -> Result<Decision> {
         let mut decision = Decision::default();
-        for first in searches[0]
-            .hits
-            .iter()
-            .take_while(|h| h.score >= self.min_mate_score)
-        {
-            for second in searches[1]
-                .hits
-                .iter()
-                .take_while(|h| h.score >= self.min_mate_score)
-            {
-                let mates = [first.placement, second.placement];
-                if mates[0].reference != mates[1].reference {
-                    continue;
-                }
-                let Some(&orientation) = self
-                    .orientations
+        let mut ends = Vec::new();
+        for orientation in self.allowed() {
+            let left = orientation.left();
+            let right = 1 - left;
+            let eligible = |i: usize| {
+                searches[i]
+                    .hits
                     .iter()
-                    .find(|o| o.strands() == mates.map(|p| p.strand))
-                else {
-                    continue;
-                };
-                let len = references[mates[0].reference].bases().len();
-                let left = orientation.left();
-                for length in self.lengths(mates[left], mates[1 - left], len) {
-                    decision.compatible = true;
-                    let score = first
-                        .score
-                        .checked_add(second.score)
-                        .and_then(|s| s.checked_add(bonus(length, orientation)))
-                        .context("pair score overflow")?;
-                    if score < self.min_pair_score || decision.best.is_some_and(|s| s > score) {
-                        continue;
+                    .enumerate()
+                    .take_while(|(_, h)| h.score >= self.min_mate_score)
+                    .filter(move |(_, h)| {
+                        h.placement.strand == orientation.strands()[i]
+                            && h.placement.span <= self.max_length
+                    })
+            };
+            ends.clear();
+            for (index, hit) in eligible(right) {
+                let p = hit.placement;
+                let len = references[p.reference].bases().len();
+                ends.push((p.reference, p.wrapped_end(len), index));
+            }
+            ends.sort_unstable();
+            for (i, a) in eligible(left) {
+                let p = a.placement;
+                let len = references[p.reference].bases().len();
+                for j in self.candidate_ends(p, len, &ends) {
+                    let b = &searches[right].hits[j];
+                    let [first, second] = if left == 0 { [i, j] } else { [j, i] };
+                    for length in self.lengths(p, b.placement, len, checks)? {
+                        decision.compatible = true;
+                        let score = a
+                            .score
+                            .checked_add(b.score)
+                            .and_then(|s| s.checked_add(bonus(length, orientation)))
+                            .context("pair score overflow")?;
+                        if score < self.min_pair_score {
+                            continue;
+                        }
+                        decision.consider(
+                            PairPlacement {
+                                first,
+                                second,
+                                orientation,
+                                fragment_length: length,
+                                score,
+                                tied: false,
+                                rescued: a.rescued || b.rescued,
+                            },
+                            max_pairs,
+                        );
                     }
-                    if decision.best != Some(score) {
-                        decision.winners.clear();
-                        decision.best = Some(score);
-                    }
-                    decision.winners.push(Winner {
-                        mates,
-                        length,
-                        orientation,
-                        score,
-                        rescued: first.rescued || second.rescued,
-                    });
                 }
             }
         }
+        ensure!(!decision.overflowed, WorkLimit::Pairs);
         Ok(decision)
     }
-}
-
-struct Winner {
-    mates: [Placement; 2],
-    length: usize,
-    orientation: Orientation,
-    score: i64,
-    rescued: bool,
 }
 
 #[derive(Default)]
 struct Decision {
     compatible: bool,
-    best: Option<i64>,
-    winners: Vec<Winner>,
+    overflowed: bool,
+    winners: Vec<PairPlacement>,
+}
+
+impl Decision {
+    fn consider(&mut self, pair: PairPlacement, limit: usize) {
+        if let Some(best) = self.winners.first() {
+            if best.score > pair.score {
+                return;
+            }
+            if best.score < pair.score {
+                self.winners.clear();
+                self.overflowed = false;
+            }
+        }
+        // A later, higher score can replace an oversized provisional tie.
+        if self.winners.len() == limit {
+            self.overflowed = true;
+        } else {
+            self.winners.push(pair);
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -156,6 +208,13 @@ pub struct PairResult {
     pub pairs: Vec<PairPlacement>,
 }
 
+fn selected(indices: impl Iterator<Item = usize>) -> Vec<usize> {
+    let mut indices: Vec<_> = indices.collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
 type Boundaries = BTreeMap<(usize, Strand, bool), BTreeMap<usize, usize>>;
 
 impl<M: Scoring> Worker<'_, M> {
@@ -173,73 +232,109 @@ impl<M: Scoring> Worker<'_, M> {
             self.search(first, floors[0])?,
             self.search(second, floors[1])?,
         ];
-        let mut decision = library.choose(&searches, &self.mapper.references, &bonus)?;
-        if !decision.compatible && !self.mapper.settings.exhaustive {
-            let targets = [0, 1].map(|i| {
-                if searches[i].can_rescue() {
-                    self.rescue_targets(&searches[1 - i], i, library)
-                } else {
-                    Boundaries::new()
+        let mut pairs = match self.choose_pairs(reads, &mut searches, floors, library, &bonus) {
+            Ok(pairs) => pairs,
+            Err(error) => {
+                let limit = error.downcast::<WorkLimit>()?;
+                for search in &mut searches {
+                    search.stats.limit(limit);
                 }
-            });
-            for (i, boundaries) in targets.into_iter().enumerate() {
-                if !boundaries.is_empty() {
-                    self.rescue(reads[i], &mut searches[i], boundaries, floors[i])?;
-                }
+                Vec::new()
             }
-            decision = library.choose(&searches, &self.mapper.references, &bonus)?;
+        };
+        pairs.sort_unstable_by_key(|p| (p.first, p.second, p.fragment_length));
+        let first_hits = selected(pairs.iter().map(|p| p.first));
+        let second_hits = selected(pairs.iter().map(|p| p.second));
+        if !self.trace_fits(first, first_hits.iter().map(|&i| &searches[0].hits[i]))
+            || !self.trace_fits(second, second_hits.iter().map(|&i| &searches[1].hits[i]))
+        {
+            pairs.clear();
+            for search in &mut searches {
+                search.stats.limit(WorkLimit::TraceCells);
+            }
         }
-        let selected = [0, 1].map(|i| {
-            decision
-                .winners
-                .iter()
-                .map(|w| w.mates[i])
-                .collect::<HashSet<_>>()
-        });
-        let indices = [0, 1].map(|i| {
-            searches[i]
-                .hits
-                .iter()
-                .map(|h| h.placement)
-                .filter(|p| selected[i].contains(p))
-                .enumerate()
-                .map(|(index, p)| (p, index))
-                .collect::<HashMap<_, _>>()
-        });
-        let tied = decision.winners.len() > 1;
-        let pairs = decision
-            .winners
-            .into_iter()
-            .map(|w| PairPlacement {
-                first: indices[0][&w.mates[0]],
-                second: indices[1][&w.mates[1]],
-                orientation: w.orientation,
-                fragment_length: w.length,
-                score: w.score,
-                tied,
-                rescued: w.rescued,
-            })
-            .collect::<Vec<_>>();
+        let tied = pairs.len() > 1;
+        for pair in &mut pairs {
+            pair.first = first_hits.binary_search(&pair.first).unwrap();
+            pair.second = second_hits.binary_search(&pair.second).unwrap();
+            pair.tied = tied;
+        }
         let [a, b] = searches;
         let reads = [
             self.report(
                 first,
                 a,
                 Some(1),
-                (!pairs.is_empty()).then_some(&selected[0]),
+                (!pairs.is_empty()).then_some(first_hits.as_slice()),
             )?,
             self.report(
                 second,
                 b,
                 Some(2),
-                (!pairs.is_empty()).then_some(&selected[1]),
+                (!pairs.is_empty()).then_some(second_hits.as_slice()),
             )?,
         ];
         Ok(PairResult { reads, pairs })
     }
 
-    fn rescue_targets(&self, anchor: &Search, missing: usize, library: &Library) -> Boundaries {
-        let mut targets = Boundaries::new();
+    fn choose_pairs(
+        &mut self,
+        reads: [&Record; 2],
+        searches: &mut [Search; 2],
+        floors: [i64; 2],
+        library: &Library,
+        bonus: &impl Fn(usize, Orientation) -> i64,
+    ) -> Result<Vec<PairPlacement>> {
+        let mapper = self.mapper;
+        let mut checks = mapper.settings.max_pair_checks;
+        let choose = |searches: &[Search; 2], checks: &mut usize| {
+            library.choose(
+                searches,
+                &mapper.references,
+                bonus,
+                checks,
+                mapper.settings.max_pairs,
+            )
+        };
+        let decision = choose(searches, &mut checks)?;
+        if decision.compatible || mapper.settings.exhaustive {
+            return Ok(decision.winners);
+        }
+        let mut targets = [Boundaries::new(), Boundaries::new()];
+        for i in 0..2 {
+            if !searches[i].can_rescue() {
+                continue;
+            }
+            let remaining = mapper.settings.max_cells - searches[i].stats.cells;
+            let columns = remaining / (reads[i].bases().len() + 1);
+            match self.rescue_targets(&searches[1 - i], i, library, columns, &mut checks)? {
+                Some(bounds) => targets[i] = bounds,
+                None => {
+                    searches[i].stats.rescue_attempted = true;
+                    searches[i].stats.limit(WorkLimit::Cells);
+                }
+            }
+        }
+        if targets.iter().all(Boundaries::is_empty) {
+            return Ok(Vec::new());
+        }
+        for (i, boundaries) in targets.into_iter().enumerate() {
+            if !boundaries.is_empty() {
+                self.rescue(reads[i], &mut searches[i], boundaries, floors[i])?;
+            }
+        }
+        Ok(choose(searches, &mut checks)?.winners)
+    }
+
+    fn rescue_targets(
+        &self,
+        anchor: &Search,
+        missing: usize,
+        library: &Library,
+        mut columns: usize,
+        checks: &mut usize,
+    ) -> Result<Option<Boundaries>> {
+        let mut targets = Some(Boundaries::new());
         for hit in anchor
             .hits
             .iter()
@@ -248,28 +343,41 @@ impl<M: Scoring> Worker<'_, M> {
             let p = hit.placement;
             let len = self.mapper.references[p.reference].bases().len();
             let low = library.min_length.max(p.span);
-            for &orientation in &library.orientations {
+            for orientation in library.allowed() {
                 if p.strand != orientation.strands()[1 - missing] || low > library.max_length {
                     continue;
                 }
+                // Charge the same range even if a different ordering of anchors
+                // would have exhausted the cell budget earlier.
+                let count = len.min(library.max_length - low + 1);
+                *checks = checks.checked_sub(count).ok_or(WorkLimit::PairChecks)?;
+                let Some(bounds) = &mut targets else { continue };
                 let left = missing == orientation.left();
-                let entry = targets
+                let entry = bounds
                     .entry((p.reference, orientation.strands()[missing], left))
                     .or_default();
                 // For the same wrapped boundary, the longest fragment admits every shorter span.
-                for d in (low..=library.max_length).rev().take(len) {
+                for d in (low..=library.max_length).rev().take(count) {
                     let pos = if left {
-                        wrap_sub((p.start + p.span % len) % len, d, len)
+                        wrap_sub(p.wrapped_end(len), d, len)
                     } else {
                         (p.start + d % len) % len
                     };
                     let limit = d.min(self.mapper.settings.max_span.unwrap_or(len));
                     let cap = entry.entry(pos).or_default();
+                    let Some(remaining) = columns
+                        .checked_sub(usize::from(*cap == 0))
+                        .and_then(|n| n.checked_sub(limit.saturating_sub(*cap)))
+                    else {
+                        targets = None;
+                        break;
+                    };
+                    columns = remaining;
                     *cap = (*cap).max(limit);
                 }
             }
         }
-        targets
+        Ok(targets)
     }
 
     fn rescue(
@@ -284,16 +392,6 @@ impl<M: Scoring> Worker<'_, M> {
             used: search.stats.cells,
             limit: self.mapper.settings.max_cells,
         };
-        let columns = targets
-            .values()
-            .flat_map(|bounds| bounds.values())
-            .try_fold(0usize, |sum, &span| sum.checked_add(span.checked_add(1)?));
-        let available = (budget.limit - budget.used) / (read.bases().len() + 1);
-        if columns.is_none_or(|total| total > available) {
-            search.stats.work_limit_reached = true;
-            return Ok(());
-        }
-
         for ((reference_id, strand, left), boundaries) in targets {
             let alignment = Alignment {
                 query: read.oriented(strand),

@@ -3,6 +3,8 @@ mod input;
 use std::collections::HashSet;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use circular_ref_based_aligner::{
@@ -56,8 +58,16 @@ struct Args {
     max_span: Option<usize>,
     #[arg(long, help = "Skip seeds with more than this many occurrences")]
     max_frequency: Option<usize>,
+    #[arg(long, default_value_t = Settings::default().max_occurrences, help = "Maximum retrieved seed occurrences per read after frequency filtering")]
+    max_occurrences: usize,
     #[arg(long, default_value_t = Settings::default().max_cells, help = "Scoring cell budget per read, including rescue")]
     max_cells: usize,
+    #[arg(long, default_value_t = Settings::default().max_trace_cells, help = "Separate cell budget per read for CIGAR traceback")]
+    max_trace_cells: usize,
+    #[arg(long, default_value_t = Settings::default().max_pair_checks, requires = "fragment", help = "Budget for mate comparisons, extra fragment lengths and rescue boundaries per input pair")]
+    max_pair_checks: usize,
+    #[arg(long, default_value_t = Settings::default().max_pairs, requires = "fragment", help = "Maximum tied winners per input pair, reported together or omitted together")]
+    max_pairs: usize,
 
     #[arg(
         long,
@@ -231,6 +241,50 @@ fn write_json(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn write_batch(
+    batch: &[Item],
+    dataset: &str,
+    mapper: &Mapper,
+    model: &Model,
+    library: Option<&Library>,
+    output: &mut impl Write,
+) -> Result<()> {
+    const BUFFERED_PLACEMENTS: usize = 4096;
+    let mut groups = Vec::from_iter(batch.iter().map(|_| OnceLock::new()));
+    let mut written = 0;
+    while written < batch.len() {
+        // Claim consecutive records so even a worker that stops after one large
+        // group leaves a complete prefix ready to write in input order.
+        let next = AtomicUsize::new(written);
+        let workers = rayon::current_num_threads().min(batch.len() - written);
+        (0..workers).into_par_iter().for_each(|_| {
+            let mut worker = mapper.worker(model);
+            let mut buffered = 0;
+            while buffered < BUFFERED_PLACEMENTS {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = batch.get(i) else { break };
+                let group = groups[i].get_or_init(|| {
+                    map_item(&mut worker, dataset, item, library)
+                        .with_context(|| format!("record {}", item.ordinal))
+                });
+                let Ok(group) = group else { break };
+                buffered += group.pairs.capacity()
+                    + group
+                        .reads
+                        .iter()
+                        .map(|r| r.placements.capacity())
+                        .sum::<usize>();
+            }
+        });
+        let end = next.into_inner().min(batch.len());
+        for slot in &mut groups[written..end] {
+            write_json(output, &slot.take().unwrap()?)?;
+        }
+        written = end;
+    }
+    Ok(())
+}
+
 fn process(
     dataset: &Dataset,
     mapper: &Mapper,
@@ -256,19 +310,7 @@ fn process(
             }
             ordinal += 1;
         }
-        let groups: Vec<_> = batch
-            .par_iter()
-            .map_init(
-                || mapper.worker(model),
-                |worker, item| {
-                    map_item(worker, &dataset.id, item, library)
-                        .with_context(|| format!("record {}", item.ordinal))
-                },
-            )
-            .collect();
-        for group in groups {
-            write_json(output, &group?)?;
-        }
+        write_batch(&batch, &dataset.id, mapper, model, library, output)?;
         if let Some(err) = input_error {
             return Err(err);
         }
@@ -304,7 +346,11 @@ fn main() -> Result<()> {
         max_band: args.max_band,
         max_span: args.max_span,
         max_frequency: args.max_frequency,
+        max_occurrences: args.max_occurrences,
         max_cells: args.max_cells,
+        max_trace_cells: args.max_trace_cells,
+        max_pair_checks: args.max_pair_checks,
+        max_pairs: args.max_pairs,
     };
     let mapper = Mapper::new(
         input::references(&args.reference)?,

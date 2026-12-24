@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::index::{Index, Occurrence, seeds};
 use crate::sequence::wrap_sub;
-use crate::{Record, Strand};
+use crate::{Record, Strand, WorkLimit};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
@@ -36,8 +36,9 @@ impl Votes {
         references: &[Record],
         index: &Index,
         max_frequency: Option<usize>,
+        max_occurrences: usize,
         radius: usize,
-    ) {
+    ) -> Result<(), WorkLimit> {
         self.candidates.clear();
         self.excluded = 0;
         self.occurrences = 0;
@@ -53,6 +54,9 @@ impl Votes {
                     self.excluded += 1;
                     continue;
                 }
+                if hits.len() > max_occurrences - self.occurrences {
+                    return Err(WorkLimit::Occurrences);
+                }
                 self.occurrences += hits.len();
                 for group in hits.chunk_by(|a, b| a.reference == b.reference) {
                     let len = references[group[0].reference].bases().len();
@@ -61,6 +65,7 @@ impl Votes {
             }
         }
         candidates(events, &mut self.candidates);
+        Ok(())
     }
 
     pub fn rank(&mut self, keep: usize) -> usize {

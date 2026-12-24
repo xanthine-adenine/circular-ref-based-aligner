@@ -42,7 +42,7 @@ Verification uses affine gaps with free reference ends. The initial band half-wi
 
 The built-in model scores exact A/C/G/T matches +2 and all other substitutions −3. A gap of length `n` costs `5 + (n - 1)`. The default single-read minimum score is 1. **These settings are provisional.** Set the threshold for the read lengths and model in use.
 
-`--exhaustive` skips the index and scores every strand, start and attainable nonempty span. Use it on small inputs to check sensitivity. Reads shorter than the seed length or without an unambiguous seed also try exhaustive search. A valid seed with no matching occurrence has a separate outcome. The default `--max-cells` budget is 10 million dynamic programming slots per read, including retries and rescue. The budget excludes traceback, seed lookup and mate combinations. A search exceeding its budget discards partial results to avoid breaking ties by coordinate.
+`--exhaustive` skips the index and scores every strand, start and attainable nonempty span. Use it on small inputs to check sensitivity. Reads shorter than the seed length or without an unambiguous seed also try exhaustive search. A valid seed with no matching occurrence has a separate outcome.
 
 ## Pairs
 
@@ -51,6 +51,22 @@ Without `--fragment`, mates are reported independently under one pair ID. With a
 The CLI adds the mate scores with a zero fragment bonus. The default mate minimum is the single-read minimum. The joint minimum defaults to twice the mate minimum and the rescue threshold defaults to the mate minimum. All highest-scoring qualifying pairs survive. Otherwise each read uses its single-read threshold.
 
 If there is no compatible placement, an eligible anchor can trigger one seed-free search of its mate's allowed intervals. An interrupted seeded search makes that mate ineligible for rescue because the order of tied candidates can affect its remaining budget. An unseedable mate can still be rescued if exhaustive fallback was too expensive to start. The mapper checks that all rescue intervals fit the remaining budget before scoring any of them. If they exceed it, the mapper flags the work limit and keeps the original search results.
+
+## Work limits
+
+Each budget takes a positive integer. The run header records all five. When a budget prevents a complete result, check `stats.work_limit_reached` and `stats.limits_reached`, including on accepted reads.
+
+| Option | Default | Work counted | Limit reported |
+| --- | ---: | --- | --- |
+| `--max-occurrences` | 10,000,000 | Seed occurrences per read across both strands after frequency filtering | `occurrences` |
+| `--max-cells` | 10,000,000 | Scoring cells per read including retries, fallback and rescue | `cells` |
+| `--max-trace-cells` | 10,000,000 | Cells to reconstruct all reported CIGARs per read | `trace_cells` |
+| `--max-pair-checks` | 10,000,000 | Candidate comparisons, extra fragment lengths and proposed rescue boundaries per input pair | `pair_checks` |
+| `--max-pairs` | 100,000 | Winning combinations per input pair, including all tied fragment lengths | `pairs` |
+
+Pair comparisons use only compatible strands and reference IDs, and only ends within the directed fragment range. Each comparison costs one check, plus one for each additional possible length. Rescue charges one check per proposed boundary per anchor and orientation before merging duplicate intervals. Comparisons before and after rescue share this budget.
+
+If the pair budget or the final tie group exceeds its limit, the mapper omits the entire group of pairs and reports the mates independently. The same applies if either mate's selected placements exceed its traceback budget. Both reads carry the limit. If independent traceback also exceeds its budget, that read retains its best score with no placements. Large result groups can cause a batch to be written in several passes, in input order.
 
 ## JSON Lines output
 
@@ -74,7 +90,7 @@ cargo clippy --all-targets --locked -- -D warnings
 
 ## Synthetic evaluation
 
-Build the example in release mode. `--count` counts single reads or pairs. The search flags `-k`, `--radius`, `--candidates`, `--band`, `--max-band`, `--max-frequency` and `--max-cells` have the same defaults as the CLI.
+Build the example in release mode. `--count` counts single reads or pairs. The search flags `-k`, `--radius`, `--candidates`, `--band`, `--max-band`, `--max-frequency` and all five work limits have the same defaults as the CLI.
 
 ```sh
 cargo build --locked --release --example evaluate
@@ -104,7 +120,7 @@ Each missed group gets one diagnostic. The evaluator checks work limits first, t
 
 | Counter | Interpretation |
 | --- | --- |
-| `work_limit` | The fast search reached a cell limit on at least one read in the missed group. |
+| `work_limit` | The fast search reached a work limit on at least one read in the missed group. |
 | `no_seed_match` | No seed voted on the target reference and strand. |
 | `frequency_limit` | The target won a window only after restoring excluded seeds and testing all candidates. |
 | `candidate_pruning` | A discarded candidate's window recovered the target. |

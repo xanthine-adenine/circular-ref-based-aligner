@@ -1,5 +1,6 @@
 use circular_ref_based_aligner::{
     Gap, Mapper, Model, Outcome, PlacementStatus, Record, Scoring, Settings, Site, Strand,
+    WorkLimit,
 };
 
 const MODEL: Model = Model {
@@ -104,6 +105,58 @@ fn distinct_search_outcomes_and_no_partial_ties() {
     assert_eq!(fallback.outcome, Outcome::Accepted);
     assert!(fallback.stats.exhaustive);
     assert_eq!(run(settings(), "NN").outcome, Outcome::BelowThreshold);
+}
+
+#[test]
+fn seed_and_traceback_limits_do_not_split_ties() {
+    let opts = Settings {
+        max_occurrences: 18,
+        max_trace_cells: 90,
+        ..settings()
+    };
+    let run = |settings| {
+        Mapper::new(
+            vec![
+                reference("ACACAC"),
+                Record::new("copy", "ACACAC", None).unwrap(),
+            ],
+            settings,
+            None,
+        )
+        .unwrap()
+        .worker(&MODEL)
+        .map(&reference("ACAC"))
+        .unwrap()
+    };
+    let complete = run(opts);
+    assert_eq!(complete.placements.len(), 6);
+    assert!(!complete.stats.work_limit_reached);
+
+    let seed = run(Settings {
+        max_occurrences: 17,
+        ..opts
+    });
+    assert_eq!(seed.outcome, Outcome::WorkLimitReached);
+    assert_eq!(seed.stats.limits_reached, [WorkLimit::Occurrences]);
+    assert_eq!(seed.stats.occurrences, 12);
+    assert_eq!(seed.stats.cells, 0);
+    assert!(seed.placements.is_empty());
+    let excluded = run(Settings {
+        max_frequency: Some(5),
+        max_occurrences: 1,
+        ..opts
+    });
+    assert_eq!(excluded.outcome, Outcome::AllMatchesExcluded);
+    assert!(!excluded.stats.work_limit_reached);
+
+    let trace = run(Settings {
+        max_trace_cells: 89,
+        ..opts
+    });
+    assert_eq!(trace.outcome, Outcome::WorkLimitReached);
+    assert_eq!(trace.stats.limits_reached, [WorkLimit::TraceCells]);
+    assert_eq!(trace.best_score, Some(8));
+    assert!(trace.placements.is_empty());
 }
 
 #[test]

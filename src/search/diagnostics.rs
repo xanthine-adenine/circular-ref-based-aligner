@@ -62,8 +62,14 @@ impl<M: Scoring> Worker<'_, M> {
         let mut status = NoSeedMatch;
         let mut frequency = settings.max_frequency;
         loop {
-            self.votes
-                .collect(read, references, index, frequency, settings.radius);
+            self.votes.collect(
+                read,
+                references,
+                index,
+                frequency,
+                settings.max_occurrences,
+                settings.radius,
+            )?;
             if !self.votes.seedable {
                 return Ok(Retained);
             }

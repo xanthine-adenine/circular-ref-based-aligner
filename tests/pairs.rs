@@ -1,5 +1,5 @@
 use circular_ref_based_aligner::{
-    Library, Mapper, Model, Orientation, Outcome, Record, Settings, Strand,
+    Library, Mapper, Model, Orientation, Outcome, Record, Settings, Strand, WorkLimit,
 };
 
 const SCORE: Model = Model {
@@ -232,6 +232,120 @@ fn over_budget_rescue_skips_the_entire_interval() {
     assert!(mate.stats.rescue_attempted && mate.stats.work_limit_reached);
     assert_eq!(mate.stats.cells, 0);
     assert!(mate.placements.is_empty());
+}
+
+#[test]
+fn pair_limits_apply_to_the_whole_group_after_filtering_endpoints() {
+    let mut lib = inward(8, 7);
+    lib.orientations.push(Orientation::FR);
+    for (checks, pairs, limit) in [
+        (12, 12, None),
+        (11, 12, Some(WorkLimit::PairChecks)),
+        (12, 11, Some(WorkLimit::Pairs)),
+    ] {
+        let refs = ["a", "b"].map(|id| Record::new(id, "AAAAAA", None).unwrap());
+        let mapper = Mapper::new(
+            refs.into(),
+            Settings {
+                max_pair_checks: checks,
+                max_pairs: pairs,
+                ..options()
+            },
+            None,
+        )
+        .unwrap();
+        let result = mapper
+            .worker(&SCORE)
+            .map_pair(&read("AAAA"), &read("TTTT"), &lib, |_, _| 0)
+            .unwrap();
+        for mate in &result.reads {
+            assert_eq!(mate.stats.limits_reached, limit.as_slice());
+            assert_eq!(mate.stats.work_limit_reached, limit.is_some());
+            assert_eq!(mate.placements.len(), 12);
+        }
+        assert_eq!(result.pairs.len(), if limit.is_some() { 0 } else { 12 });
+        for pair in result.pairs {
+            let first = &result.reads[0].placements[pair.first];
+            let second = &result.reads[1].placements[pair.second];
+            assert_eq!(first.reference, second.reference);
+            assert_eq!(second.start, (first.start + 4) % 6);
+            assert!(pair.tied);
+        }
+    }
+}
+
+#[test]
+fn rescue_and_pairing_share_one_comparison_budget_at_every_origin() {
+    let model = Model {
+        min_score: 3,
+        ..SCORE
+    };
+    let mut bases = b"ACGCTTGAAGTC".to_vec();
+    for rotation in 0..bases.len() {
+        for max_pair_checks in [1, 2] {
+            let mapper = Mapper::new(
+                vec![Record::new("r", bases.clone(), None).unwrap()],
+                Settings {
+                    max_pair_checks,
+                    ..options()
+                },
+                None,
+            )
+            .unwrap();
+            let result = mapper
+                .worker(&model)
+                .map_pair(&read("ACGC"), &read("TCCA"), &inward(8, 3), |_, _| 0)
+                .unwrap();
+            let mate = &result.reads[1];
+            assert_eq!((mate.placements[0].start + rotation) % bases.len(), 4);
+            assert!(mate.placements[0].rescued);
+            if max_pair_checks == 1 {
+                assert!(result.pairs.is_empty());
+                assert_eq!(mate.stats.limits_reached, [WorkLimit::PairChecks]);
+            } else {
+                assert_eq!(result.pairs[0].score, 11);
+                assert!(!mate.stats.work_limit_reached);
+            }
+        }
+        bases.rotate_left(1);
+    }
+}
+
+#[test]
+fn a_better_pair_supersedes_an_oversized_tie_across_revolutions() {
+    let mapper = Mapper::new(
+        vec![read("ACGCTTGAAGTC")],
+        Settings {
+            max_pairs: 1,
+            max_pair_checks: 3,
+            ..options()
+        },
+        None,
+    )
+    .unwrap();
+    let mut worker = mapper.worker(&SCORE);
+    let (a, b) = (read("ACGC"), read("TCAA"));
+    let mut lib = Library {
+        max_length: 32,
+        ..inward(8, 8)
+    };
+    let result = worker
+        .map_pair(&a, &b, &lib, |d, _| i64::from(d == 32))
+        .unwrap();
+    assert_eq!(result.pairs.len(), 1);
+    assert_eq!(result.pairs[0].fragment_length, 32);
+    assert!(!result.pairs[0].tied);
+    assert!(result.reads.iter().all(|r| !r.stats.work_limit_reached));
+
+    lib.max_length = usize::MAX;
+    let result = worker
+        .map_pair(&a, &b, &lib, |_, _| panic!("over budget"))
+        .unwrap();
+    assert!(result.pairs.is_empty());
+    assert_eq!(
+        result.reads[0].stats.limits_reached,
+        [WorkLimit::PairChecks]
+    );
 }
 
 #[test]

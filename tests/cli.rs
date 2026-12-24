@@ -128,6 +128,44 @@ fn ordered_batches_independent_of_dataset_order_or_worker_count() {
 }
 
 #[test]
+fn large_tie_groups_flush_in_order_within_a_batch() {
+    let fixture = Fixture::new("large-batch");
+    fixture.write("ref.fa", &format!(">repeat\n{}\n", "A".repeat(64)));
+    let records: String = (1..=5)
+        .map(|i| format!(">p{i}/1\nAAAA\n>p{i}/2\nTTTT\n"))
+        .collect();
+    fixture.write("pairs.fa", &records);
+    let groups = fixture.results(&[
+        "--interleaved",
+        "sample",
+        "pairs.fa",
+        "--threads",
+        "2",
+        "--batch-size",
+        "5",
+        "-k",
+        "4",
+        "--radius",
+        "0",
+        "--band",
+        "0",
+        "--max-band",
+        "0",
+        "--orientations",
+        "FR",
+        "--fragment",
+        "4",
+        "67",
+    ]);
+    assert_eq!(groups.len(), 6);
+    for (ordinal, group) in groups.iter().enumerate().skip(1) {
+        assert_eq!(group["ordinal"], ordinal);
+        assert_eq!(group["pair_id"], format!("p{ordinal}"));
+        assert_eq!(group["pairs"].as_array().unwrap().len(), 4096);
+    }
+}
+
+#[test]
 fn separate_and_interleaved_mates_agree_and_missing_library_is_independent() {
     let fixture = Fixture::new("pairs");
     let first = "@p/1\nACGC\n+\nIIII\n";
@@ -164,6 +202,62 @@ fn separate_and_interleaved_mates_agree_and_missing_library_is_independent() {
     assert_eq!(c[1]["pair_id"], "p");
     assert_eq!(c[1]["reads"][1]["mate"], 2);
     assert!(c[1]["pairs"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn pair_and_traceback_limits_keep_independent_results_and_identify_the_limit() {
+    let fixture = Fixture::new("limits");
+    let run = |flag, limit, high| {
+        fixture.results(&[
+            "--interleaved",
+            "sample",
+            "pairs.fa",
+            "-k",
+            "4",
+            "--radius",
+            "0",
+            "--band",
+            "1",
+            "--max-band",
+            "1",
+            "--fragment",
+            "8",
+            high,
+            "--orientations",
+            "FR",
+            "--min-score",
+            "3",
+            flag,
+            limit,
+        ])
+    };
+    fixture.write("pairs.fa", ">p/1\nACGC\n>p/2\nTCAA\n");
+    for (flag, cause) in [
+        ("--max-pairs", "pairs"),
+        ("--max-pair-checks", "pair_checks"),
+    ] {
+        let result = run(flag, "1", "20");
+        assert_eq!(result[0]["settings"][format!("max_{cause}")], 1);
+        assert_eq!(result[1]["pairs"], serde_json::json!([]));
+        for mate in result[1]["reads"].as_array().unwrap() {
+            assert_eq!(mate["stats"]["limits_reached"], serde_json::json!([cause]));
+            assert_eq!(mate["outcome"], "accepted");
+        }
+    }
+
+    fixture.write("pairs.fa", ">p/1\nACGC\n>p/2\nTCCA\n");
+    let result = run("--max-trace-cells", "24", "8");
+    assert_eq!(result[1]["pairs"], serde_json::json!([]));
+    let reads = &result[1]["reads"];
+    assert_eq!(reads[0]["outcome"], "accepted");
+    assert_eq!(reads[1]["outcome"], "work_limit_reached");
+    assert_eq!(reads[1]["best_score"], 3);
+    assert_eq!(
+        reads[1]["stats"]["limits_reached"],
+        serde_json::json!(["trace_cells"])
+    );
+    let exact = run("--max-trace-cells", "25", "8");
+    assert_eq!(exact[1]["pairs"][0]["score"], 11);
 }
 
 #[test]

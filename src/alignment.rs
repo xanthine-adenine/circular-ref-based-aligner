@@ -3,6 +3,7 @@ use std::fmt::Write;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+use crate::WorkLimit;
 use crate::sequence::{Oriented, Record, Strand, wrap_sub};
 
 #[derive(Clone, Copy)]
@@ -71,6 +72,12 @@ pub struct Placement {
     pub span: usize,
 }
 
+impl Placement {
+    pub(crate) fn wrapped_end(self, len: usize) -> usize {
+        (self.start + self.span % len) % len
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Hit {
     pub placement: Placement,
@@ -79,17 +86,6 @@ pub(crate) struct Hit {
     pub rescued: bool,
 }
 
-#[derive(Debug)]
-pub(crate) struct WorkLimit;
-
-impl std::fmt::Display for WorkLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("alignment work limit reached")
-    }
-}
-
-impl std::error::Error for WorkLimit {}
-
 pub(crate) struct Budget {
     pub used: usize,
     pub limit: usize,
@@ -97,7 +93,7 @@ pub(crate) struct Budget {
 
 impl Budget {
     pub fn charge(&mut self, cells: usize) -> Result<()> {
-        ensure!(cells <= self.limit - self.used, WorkLimit);
+        ensure!(cells <= self.limit - self.used, WorkLimit::Cells);
         self.used += cells;
         Ok(())
     }
@@ -642,7 +638,7 @@ pub(crate) fn exhaustive(
     });
     ensure!(
         work.is_some_and(|n| n <= budget.limit - budget.used),
-        WorkLimit
+        WorkLimit::Cells
     );
     for (reference_id, reference) in references.iter().enumerate() {
         let len = reference.bases().len();

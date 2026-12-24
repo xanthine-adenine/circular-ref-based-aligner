@@ -9,10 +9,10 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-use crate::alignment::{Alignment, Budget, Hit, Rows, WorkLimit, exhaustive};
+use crate::alignment::{Alignment, Budget, Hit, Rows, exhaustive};
 use crate::index::{Index, digest};
 use crate::votes::Votes;
-use crate::{Placement, Record, Scoring, Strand};
+use crate::{Record, Scoring, Strand};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Settings {
@@ -24,7 +24,11 @@ pub struct Settings {
     pub max_band: usize,
     pub max_span: Option<usize>,
     pub max_frequency: Option<usize>,
+    pub max_occurrences: usize,
     pub max_cells: usize,
+    pub max_trace_cells: usize,
+    pub max_pair_checks: usize,
+    pub max_pairs: usize,
 }
 
 impl Default for Settings {
@@ -38,7 +42,11 @@ impl Default for Settings {
             max_band: 16,
             max_span: None,
             max_frequency: None,
+            max_occurrences: 10_000_000,
             max_cells: 10_000_000,
+            max_trace_cells: 10_000_000,
+            max_pair_checks: 10_000_000,
+            max_pairs: 100_000,
         }
     }
 }
@@ -55,6 +63,30 @@ pub enum Outcome {
     WorkLimitReached,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkLimit {
+    Occurrences,
+    Cells,
+    TraceCells,
+    PairChecks,
+    Pairs,
+}
+
+impl std::fmt::Display for WorkLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Occurrences => "seed occurrence limit reached",
+            Self::Cells => "alignment work limit reached",
+            Self::TraceCells => "traceback work limit reached",
+            Self::PairChecks => "pair comparison limit reached",
+            Self::Pairs => "pair output limit reached",
+        })
+    }
+}
+
+impl std::error::Error for WorkLimit {}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Stats {
     pub occurrences: usize,
@@ -65,7 +97,18 @@ pub struct Stats {
     pub exhaustive: bool,
     pub cells: usize,
     pub work_limit_reached: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub limits_reached: Vec<WorkLimit>,
     pub rescue_attempted: bool,
+}
+
+impl Stats {
+    pub(crate) fn limit(&mut self, limit: WorkLimit) {
+        self.work_limit_reached = true;
+        if !self.limits_reached.contains(&limit) {
+            self.limits_reached.push(limit);
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -111,7 +154,20 @@ impl Mapper {
             );
         }
         ensure!(settings.max_span != Some(0), "max span must be positive");
+        ensure!(
+            settings.max_occurrences > 0,
+            "max occurrences must be positive"
+        );
         ensure!(settings.max_cells > 0, "max cells must be positive");
+        ensure!(
+            settings.max_trace_cells > 0,
+            "max trace cells must be positive"
+        );
+        ensure!(
+            settings.max_pair_checks > 0,
+            "max pair checks must be positive"
+        );
+        ensure!(settings.max_pairs > 0, "max pairs must be positive");
         let digest = digest(&references);
         let index = if settings.exhaustive {
             None
@@ -226,15 +282,15 @@ impl<M: Scoring> Worker<'_, M> {
         search.stats.cells = budget.used;
         match result {
             Ok(()) => search.rank(floor),
-            Err(error) if error.is::<WorkLimit>() => {
+            Err(error) => {
+                let limit = error.downcast::<WorkLimit>()?;
                 search.hits.clear();
                 search.filtered = None;
-                search.stats.work_limit_reached = true;
+                search.stats.limit(limit);
                 if search.outcome != Outcome::Unseedable {
                     search.outcome = Outcome::WorkLimitReached;
                 }
             }
-            Err(error) => return Err(error),
         }
         Ok(search)
     }
@@ -249,15 +305,17 @@ impl<M: Scoring> Worker<'_, M> {
         let settings = self.mapper.settings;
         let references = &self.mapper.references;
         if let Some(index) = &self.mapper.index {
-            self.votes.collect(
+            let result = self.votes.collect(
                 read,
                 references,
                 index,
                 settings.max_frequency,
+                settings.max_occurrences,
                 settings.radius,
             );
             search.stats.seeds_excluded = self.votes.excluded;
             search.stats.occurrences = self.votes.occurrences;
+            result?;
             if self.votes.seedable {
                 if self.votes.occurrences == 0 {
                     search.outcome = if self.votes.excluded > 0 {
@@ -310,26 +368,55 @@ impl<M: Scoring> Worker<'_, M> {
         Ok(())
     }
 
+    pub(crate) fn trace_fits<'a>(
+        &self,
+        read: &Record,
+        mut hits: impl Iterator<Item = &'a Hit>,
+    ) -> bool {
+        let mut columns = self.mapper.settings.max_trace_cells / (read.bases().len() + 1);
+        hits.all(|hit| {
+            let width = hit.band.map_or(hit.placement.span, |(h, _)| 2 * h);
+            if width >= columns {
+                return false;
+            }
+            columns -= width + 1;
+            true
+        })
+    }
+
     pub(crate) fn report(
         &mut self,
         read: &Record,
-        search: Search,
+        mut search: Search,
         mate: Option<u8>,
-        selected: Option<&HashSet<Placement>>,
+        selected: Option<&[usize]>,
     ) -> Result<ReadResult> {
         let min_score = self.model.min_score(read);
         let best_score = search.hits.first().map(|h| h.score).or(search.filtered);
+        let mut hits = search.hits.as_slice();
+        if selected.is_none() {
+            hits = &hits[..hits.partition_point(|h| h.score >= min_score)];
+            if !self.trace_fits(read, hits.iter()) {
+                search.stats.limit(WorkLimit::TraceCells);
+                return Ok(ReadResult {
+                    read_id: read.id().to_owned(),
+                    mate,
+                    outcome: Outcome::WorkLimitReached,
+                    best_score,
+                    placements: Vec::new(),
+                    stats: search.stats,
+                });
+            }
+        }
         let mut placements = Vec::new();
         let mut index = 0;
-        for group in search.hits.chunk_by(|a, b| a.score == b.score) {
-            if selected.is_none() && group[0].score < min_score {
-                break;
-            }
+        for group in hits.chunk_by(|a, b| a.score == b.score) {
             let next = index + group.len();
             let next_score = search.hits.get(next).map(|h| h.score).or(search.filtered);
-            for &hit in group {
+            for (offset, &hit) in group.iter().enumerate() {
                 let p = hit.placement;
-                if selected.is_some_and(|set| !set.contains(&p)) {
+                if selected.is_some_and(|indices| indices.binary_search(&(index + offset)).is_err())
+                {
                     continue;
                 }
                 let alignment = Alignment {
