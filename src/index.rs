@@ -47,7 +47,7 @@ pub(crate) fn seeds(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Occurrence {
     pub reference: usize,
     pub position: usize,
@@ -210,12 +210,17 @@ impl Index {
                     .is_some_and(|r| position < r.bases().len()),
                 "invalid occurrence"
             );
-            entries.push(Occurrence {
-                reference,
-                position,
-            });
             let range = ranges.entry(key).or_insert(i..i);
             ensure!(range.end == i, "noncontiguous seed occurrences");
+            let hit = Occurrence {
+                reference,
+                position,
+            };
+            ensure!(
+                range.start == i || entries[i - 1] < hit,
+                "unordered seed occurrences"
+            );
+            entries.push(hit);
             range.end += 1;
         }
         let mut checksum = [0; 32];

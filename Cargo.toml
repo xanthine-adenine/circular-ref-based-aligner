@@ -3,6 +3,10 @@ name = "circular-ref-based-aligner"
 version = "0.1.0"
 edition = "2024"
 
+[[example]]
+name = "evaluate"
+test = true
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

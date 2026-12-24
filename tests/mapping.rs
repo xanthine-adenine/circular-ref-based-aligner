@@ -1,5 +1,5 @@
 use circular_ref_based_aligner::{
-    Gap, Mapper, Model, Outcome, Record, Scoring, Settings, Site, Strand,
+    Gap, Mapper, Model, Outcome, PlacementStatus, Record, Scoring, Settings, Site, Strand,
 };
 
 const MODEL: Model = Model {
@@ -104,6 +104,125 @@ fn distinct_search_outcomes_and_no_partial_ties() {
     assert_eq!(fallback.outcome, Outcome::Accepted);
     assert!(fallback.stats.exhaustive);
     assert_eq!(run(settings(), "NN").outcome, Outcome::BelowThreshold);
+}
+
+#[test]
+fn replay_distinguishes_missing_seeds_band_limits_and_window_selection() {
+    let refs = vec![reference("ACGCTTGAAGTC")];
+    let opts = Settings {
+        k: 4,
+        radius: 0,
+        band: 0,
+        max_band: 0,
+        ..settings()
+    };
+    let exact = Mapper::new(
+        refs.clone(),
+        Settings {
+            exhaustive: true,
+            ..opts
+        },
+        None,
+    )
+    .unwrap();
+    let narrow = Mapper::new(refs.clone(), opts, None).unwrap();
+    let wide = Mapper::new(
+        refs,
+        Settings {
+            band: 1,
+            max_band: 2,
+            ..opts
+        },
+        None,
+    )
+    .unwrap();
+    let mut oracle = exact.worker(&MODEL);
+    let mut worker = narrow.worker(&MODEL);
+    for (bases, expected) in [
+        ("ACGT", PlacementStatus::NoSeedMatch),
+        ("ACGACTTG", PlacementStatus::BandLimit),
+        ("ACGCT", PlacementStatus::Retained),
+        ("ACG", PlacementStatus::Retained),
+    ] {
+        let read = reference(bases);
+        let target = &oracle.map(&read).unwrap().placements[0];
+        assert_eq!(
+            worker
+                .placement_status(&read, target, Settings::default().max_cells)
+                .unwrap(),
+            expected
+        );
+    }
+    let read = reference("ACGCT");
+    let exact = oracle.map(&read).unwrap();
+    let shorter = exact
+        .placements
+        .iter()
+        .find(|p| p.start == 0 && p.span == 4 && p.strand == Strand::Forward)
+        .unwrap();
+    assert_eq!(
+        worker
+            .placement_status(&read, shorter, Settings::default().max_cells)
+            .unwrap(),
+        PlacementStatus::BandLimit
+    );
+    let mut wide = wide.worker(&MODEL);
+    assert_eq!(
+        wide.placement_status(&read, shorter, Settings::default().max_cells)
+            .unwrap(),
+        PlacementStatus::WindowSelection
+    );
+    assert_eq!(wide.map(&read).unwrap().best_score, Some(10));
+}
+
+#[test]
+fn replay_checks_discarded_candidates_and_excluded_seeds() {
+    let refs = vec![
+        reference("ACGAACGGACAG"),
+        Record::new("decoy", "ACGTACGGTTTT", None).unwrap(),
+    ];
+    let read = reference("ACGTACGGTCAG");
+    let opts = Settings {
+        k: 4,
+        candidates: 1,
+        radius: 0,
+        band: 0,
+        max_band: 0,
+        ..settings()
+    };
+    let oracle = Mapper::new(
+        refs.clone(),
+        Settings {
+            exhaustive: true,
+            ..opts
+        },
+        None,
+    )
+    .unwrap();
+    let target = &oracle.worker(&MODEL).map(&read).unwrap().placements[0];
+    assert_eq!((target.reference.as_str(), target.score), ("circle", 14));
+    for (max_frequency, expected) in [
+        (None, PlacementStatus::CandidatePruning),
+        (Some(0), PlacementStatus::FrequencyLimit),
+    ] {
+        let mapper = Mapper::new(
+            refs.clone(),
+            Settings {
+                max_frequency,
+                ..opts
+            },
+            None,
+        )
+        .unwrap();
+        let mut worker = mapper.worker(&MODEL);
+        assert!(worker.map(&read).unwrap().best_score < Some(target.score));
+        assert_eq!(
+            worker
+                .placement_status(&read, target, Settings::default().max_cells)
+                .unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]

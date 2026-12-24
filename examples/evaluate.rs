@@ -1,25 +1,62 @@
+mod evaluation;
+
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use circular_ref_based_aligner::{
-    Library, Mapper, Model, Orientation, Outcome, Record, Settings, Strand,
+    Library, Mapper, Model, Orientation, Outcome, ReadResult, Record, Settings, Strand,
 };
 use clap::{Parser, ValueEnum};
+use evaluation::Recall;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Mode {
     Single,
     Paired,
     Recall,
+    PairedRecall,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Panel {
+    Random,
+    Related,
+    Repeated,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Errors {
+    Mixed,
+    Clustered,
+    Exact,
 }
 
 #[derive(Parser)]
+#[command(about = "Measure single-worker throughput or recall on deterministic synthetic inputs")]
 struct Args {
     mode: Mode,
-    #[arg(long, default_value_t = 1000)]
+    #[arg(long, default_value_t = 1000, help = "Number of reads or pairs")]
     count: usize,
-    #[arg(short = 'k', default_value_t = Settings::default().k)]
+    #[arg(long, value_enum, default_value_t = Panel::Random)]
+    panel: Panel,
+    #[arg(long, value_enum, default_value_t = Errors::Mixed)]
+    errors: Errors,
+    #[arg(long, value_names = ["MIN", "MAX"], num_args = 2)]
+    fragment: Vec<usize>,
+    #[arg(short = 'k', long, default_value_t = Settings::default().k)]
     seed_length: usize,
+    #[arg(long, default_value_t = Settings::default().radius)]
+    radius: usize,
+    #[arg(long, default_value_t = Settings::default().candidates)]
+    candidates: usize,
+    #[arg(long, default_value_t = Settings::default().band)]
+    band: usize,
+    #[arg(long, default_value_t = Settings::default().max_band)]
+    max_band: usize,
+    #[arg(long)]
+    max_frequency: Option<usize>,
+    #[arg(long, default_value_t = Settings::default().max_cells)]
+    max_cells: usize,
 }
 
 fn circle(len: usize) -> Vec<u8> {
@@ -32,11 +69,35 @@ fn circle(len: usize) -> Vec<u8> {
         .collect()
 }
 
+fn change(base: &mut u8) {
+    *base = if *base == b'A' { b'C' } else { b'A' };
+}
+
+fn references(panel: Panel, small: bool) -> Result<Vec<Record>> {
+    let bases = match (panel, small) {
+        (Panel::Repeated, true) => circle(31).repeat(2),
+        (Panel::Repeated, false) => circle(100).repeat(10),
+        (_, true) => circle(61),
+        (_, false) => circle(1000),
+    };
+    let mut records = vec![Record::new("circle", bases, None)?];
+    if matches!(panel, Panel::Related) {
+        let mut sibling = records[0].bases().to_vec();
+        records.push(Record::new("copy", sibling.clone(), None)?);
+        for base in sibling.iter_mut().skip(7).step_by(17) {
+            change(base);
+        }
+        records.push(Record::new("sibling", sibling, None)?);
+    }
+    Ok(records)
+}
+
 fn read(
     bases: &[u8],
     start: usize,
     length: usize,
     reverse: bool,
+    errors: Errors,
     variant: usize,
 ) -> Result<Record> {
     let mut seq: Vec<_> = bases
@@ -47,15 +108,27 @@ fn read(
         .take(length)
         .collect();
     let mid = length / 2;
-    match variant % 5 {
-        1 => seq[mid] = if seq[mid] == b'A' { b'C' } else { b'A' },
-        2 => seq.insert(mid, b'C'),
-        3 => {
+    match (errors, variant % 5) {
+        (Errors::Mixed, 1) => change(&mut seq[mid]),
+        (Errors::Mixed, 2) => seq.insert(mid, b'C'),
+        (Errors::Mixed, 3) => {
             seq.remove(mid);
         }
-        4 => {
+        (Errors::Mixed, 4) => {
             seq[mid / 2] = b'N';
             seq[mid + mid / 2] = b'N';
+        }
+        (Errors::Clustered, 0) => seq[mid - 2..mid + 2].iter_mut().for_each(change),
+        (Errors::Clustered, 1) => {
+            seq.splice(mid..mid, *b"AGCTGA");
+        }
+        (Errors::Clustered, 2) => {
+            seq.drain(mid..mid + 6);
+        }
+        (Errors::Clustered, 3) => seq[mid - 2..mid + 2].fill(b'N'),
+        (Errors::Clustered, 4) => {
+            change(&mut seq[mid - 3]);
+            change(&mut seq[mid + 3]);
         }
         _ => {}
     }
@@ -70,14 +143,38 @@ fn read(
     Record::new("synthetic", bases, None)
 }
 
+#[derive(Default)]
+struct Totals {
+    reads: usize,
+    accepted: usize,
+    occurrences: usize,
+    windows: usize,
+    cells: usize,
+    work_limits: usize,
+    rescued_pairs: usize,
+}
+
+impl Totals {
+    fn add(&mut self, read: &ReadResult) {
+        self.reads += 1;
+        self.occurrences += read.stats.occurrences;
+        self.windows += read.stats.windows;
+        self.cells += read.stats.cells;
+        self.work_limits += usize::from(read.stats.work_limit_reached);
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.count > 0, "count must be positive");
-    let recall = matches!(args.mode, Mode::Recall);
-    let paired = matches!(args.mode, Mode::Paired);
-    let (length, size) = if recall { (24, 61) } else { (100, 1000) };
-    let bases = circle(size);
-    let reference = Record::new("circle", bases.clone(), None)?;
+    let recall = matches!(args.mode, Mode::Recall | Mode::PairedRecall);
+    let paired = matches!(args.mode, Mode::Paired | Mode::PairedRecall);
+    ensure!(
+        paired || args.fragment.is_empty(),
+        "--fragment requires a paired mode"
+    );
+    let (length, fragment, tolerance) = if recall { (24, 52, 4) } else { (100, 220, 20) };
+    let refs = references(args.panel, recall)?;
     let model = Model {
         match_score: 2,
         mismatch_score: -3,
@@ -87,89 +184,122 @@ fn main() -> Result<()> {
     };
     let settings = Settings {
         k: args.seed_length,
+        candidates: args.candidates,
+        radius: args.radius,
+        band: args.band,
+        max_band: args.max_band,
+        max_frequency: args.max_frequency,
+        max_cells: args.max_cells,
         ..Settings::default()
     };
     let start = Instant::now();
-    let mapper = Mapper::new(vec![reference.clone()], settings, None)?;
+    let mapper = Mapper::new(refs.clone(), settings, None)?;
     let build = start.elapsed();
     let mut worker = mapper.worker(&model);
     let library = Library {
-        orientations: vec![Orientation::FR],
-        min_length: 200,
-        max_length: 240,
+        orientations: vec![Orientation::FR, Orientation::RF],
+        min_length: args
+            .fragment
+            .first()
+            .copied()
+            .unwrap_or(fragment - tolerance),
+        max_length: args
+            .fragment
+            .last()
+            .copied()
+            .unwrap_or(fragment + tolerance),
         min_mate_score: model.min_score,
         min_pair_score: 2 * model.min_score,
         rescue_score: model.min_score,
     };
-    let oracle = Mapper::new(
-        vec![reference],
-        Settings {
-            exhaustive: true,
-            ..settings
-        },
-        None,
-    )?;
-    let mut oracle_worker = oracle.worker(&model);
-    let (mut accepted, mut optimal, mut seed_misses) = (0, 0, 0);
-    let (mut occurrences, mut windows) = (0, 0);
+    library.validate()?;
+    let oracle = recall
+        .then(|| {
+            Mapper::new(
+                refs.clone(),
+                Settings {
+                    exhaustive: true,
+                    ..Settings::default()
+                },
+                None,
+            )
+        })
+        .transpose()?;
+    let mut oracle_worker = oracle.as_ref().map(|mapper| mapper.worker(&model));
+    let mut results = Recall::default();
+    let mut totals = Totals::default();
     let start = Instant::now();
     for i in 0..args.count {
-        let offset = i * 37 % size;
-        let first = read(&bases, offset, length, !paired && i % 2 == 1, i)?;
+        let bases = refs[i % refs.len()].bases();
+        let offset = i * 37 % bases.len();
+        let first = read(bases, offset, length, !paired && i % 2 == 1, args.errors, i)?;
         if paired {
-            let second = read(&bases, offset + 120, length, true, i + 1)?;
-            let result = worker.map_pair(&first, &second, &library, |_, _| 0)?;
-            accepted += usize::from(!result.pairs.is_empty());
-            for mate in result.reads {
-                occurrences += mate.stats.occurrences;
-                windows += mate.stats.windows;
+            let second = read(
+                bases,
+                offset + fragment - length,
+                length,
+                true,
+                args.errors,
+                i + 1,
+            )?;
+            let [a, b] = if i % 2 == 0 {
+                [&first, &second]
+            } else {
+                [&second, &first]
+            };
+            let result = worker.map_pair(a, b, &library, |_, _| 0)?;
+            totals.accepted += usize::from(!result.pairs.is_empty());
+            totals.rescued_pairs += usize::from(result.pairs.iter().any(|p| p.rescued));
+            for mate in &result.reads {
+                totals.add(mate);
+            }
+            if let Some(oracle) = &mut oracle_worker {
+                let exact = oracle.map_pair(a, b, &library, |_, _| 0)?;
+                results.paired(&mut worker, [a, b], &result, &exact)?;
             }
         } else {
             let result = worker.map(&first)?;
-            occurrences += result.stats.occurrences;
-            windows += result.stats.windows;
-            if recall {
-                let exact = oracle_worker.map(&first)?;
-                ensure!(
-                    !exact.stats.work_limit_reached,
-                    "exhaustive search exceeded its budget"
-                );
-                if exact.outcome == Outcome::Accepted {
-                    accepted += 1;
-                    let found = result.placements.iter().any(|hit| {
-                        exact
-                            .placements
-                            .iter()
-                            .take_while(|p| p.rank == 1)
-                            .any(|p| {
-                                (p.score, p.strand, p.start, p.span)
-                                    == (hit.score, hit.strand, hit.start, hit.span)
-                            })
-                    });
-                    optimal += usize::from(found);
-                    seed_misses += usize::from(!found && result.outcome == Outcome::NoSeedMatch);
-                }
-            } else {
-                accepted += usize::from(result.outcome == Outcome::Accepted);
+            totals.add(&result);
+            totals.accepted += usize::from(result.outcome == Outcome::Accepted);
+            if let Some(oracle) = &mut oracle_worker {
+                let exact = oracle.map(&first)?;
+                results.single(&mut worker, &first, &result, &exact)?;
             }
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
-    let reads = if paired { 2 * args.count } else { args.count };
     println!(
-        "mode={:?} k={} index_build={build:?} reads={reads} occurrences={occurrences} windows={windows}",
-        args.mode, settings.k
+        "mode={:?} panel={:?} errors={:?} k={} radius={} candidates={} band={} max_band={} max_frequency={:?} max_cells={} index_build={build:?}",
+        args.mode,
+        args.panel,
+        args.errors,
+        settings.k,
+        settings.radius,
+        settings.candidates,
+        settings.band,
+        settings.max_band,
+        settings.max_frequency,
+        settings.max_cells
+    );
+    if paired {
+        println!(
+            "fragment={}..={} rescued_pairs={}",
+            library.min_length, library.max_length, totals.rescued_pairs
+        );
+    }
+    println!(
+        "reads={} accepted_groups={} occurrences={} windows={} cells={} work_limited_reads={}",
+        totals.reads,
+        totals.accepted,
+        totals.occurrences,
+        totals.windows,
+        totals.cells,
+        totals.work_limits
     );
     if recall {
-        println!(
-            "exhaustive_accepted={accepted} optimal_retained={optimal} no_seed_match={seed_misses} other_misses={}",
-            accepted - optimal - seed_misses
-        );
+        results.print();
     } else {
-        println!(
-            "accepted_groups={accepted} reads_per_second={:.0}",
-            reads as f64 / elapsed
-        );
+        println!("reads_per_second={:.0}", totals.reads as f64 / elapsed);
     }
     Ok(())
 }

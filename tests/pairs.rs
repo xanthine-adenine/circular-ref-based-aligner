@@ -90,6 +90,25 @@ fn failed_exhaustive_fallback_leaves_budget_for_rescue() {
 }
 
 #[test]
+fn over_budget_rescue_skips_the_entire_interval() {
+    let mapper = Mapper::new(vec![read("ACGCTTGAAGTC")], options(), None).unwrap();
+    let lib = Library {
+        max_length: 25,
+        ..library()
+    };
+    let result = mapper
+        .worker(&SCORE)
+        .map_pair(&read("ACGC"), &read("TCA"), &lib, |_, _| 0)
+        .unwrap();
+    assert!(result.pairs.is_empty());
+    assert_eq!(result.reads[0].outcome, Outcome::Accepted);
+    let mate = &result.reads[1];
+    assert!(mate.stats.rescue_attempted && mate.stats.work_limit_reached);
+    assert_eq!(mate.stats.cells, 0);
+    assert!(mate.placements.is_empty());
+}
+
+#[test]
 fn directed_length_and_bonus_agree_in_both_modes() {
     for exhaustive in [true, false] {
         let mapper = Mapper::new(

@@ -1,3 +1,7 @@
+mod diagnostics;
+
+pub use diagnostics::PlacementStatus;
+
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
@@ -187,12 +191,17 @@ impl<M: Scoring> Worker<'_, M> {
         self.report(read, search, None, None)
     }
 
-    pub(crate) fn search(&mut self, read: &Record, floor: i64) -> Result<Search> {
+    fn check_read(&self, read: &Record) -> Result<()> {
         ensure!(
             !self.model.requires_qualities() || read.qualities().is_some(),
             "scoring model requires qualities for {}",
             read.id()
         );
+        Ok(())
+    }
+
+    pub(crate) fn search(&mut self, read: &Record, floor: i64) -> Result<Search> {
+        self.check_read(read)?;
         let mut search = Search {
             hits: Vec::new(),
             stats: Stats::default(),
@@ -230,12 +239,17 @@ impl<M: Scoring> Worker<'_, M> {
         let settings = self.mapper.settings;
         let references = &self.mapper.references;
         if let Some(index) = &self.mapper.index {
-            self.votes
-                .collect(read, references, index, settings.max_frequency);
+            self.votes.collect(
+                read,
+                references,
+                index,
+                settings.max_frequency,
+                settings.radius,
+            );
             search.stats.seeds_excluded = self.votes.excluded;
-            search.stats.occurrences = self.votes.hit_count();
+            search.stats.occurrences = self.votes.occurrences;
             if self.votes.seedable {
-                if self.votes.hit_count() == 0 {
+                if self.votes.occurrences == 0 {
                     search.outcome = if self.votes.excluded > 0 {
                         Outcome::AllMatchesExcluded
                     } else {
@@ -243,10 +257,9 @@ impl<M: Scoring> Worker<'_, M> {
                     };
                     return Ok(());
                 }
-                search.stats.candidates_pruned =
-                    self.votes
-                        .rank(references, settings.radius, settings.candidates);
-                for c in &self.votes.candidates {
+                let keep = self.votes.rank(settings.candidates);
+                search.stats.candidates_pruned = self.votes.candidates.len() - keep;
+                for c in &self.votes.candidates[..keep] {
                     let reference = &references[c.reference];
                     let alignment = Alignment {
                         query: read.oriented(c.strand),

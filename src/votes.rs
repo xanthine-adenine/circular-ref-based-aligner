@@ -1,16 +1,9 @@
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
-use crate::index::{Index, seeds};
+use crate::index::{Index, Occurrence, seeds};
 use crate::sequence::wrap_sub;
 use crate::{Record, Strand};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Vote {
-    reference: usize,
-    strand: Strand,
-    start: usize,
-    offset: usize,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Candidate {
@@ -21,12 +14,19 @@ pub(crate) struct Candidate {
 }
 
 #[derive(Default)]
+struct Event {
+    voted: bool,
+    change: isize,
+}
+
+type Events = BTreeMap<(usize, Strand, usize), Event>;
+
+#[derive(Default)]
 pub(crate) struct Votes {
-    votes: Vec<Vote>,
-    counts: Vec<usize>,
     pub candidates: Vec<Candidate>,
     pub seedable: bool,
     pub excluded: usize,
+    pub occurrences: usize,
 }
 
 impl Votes {
@@ -36,12 +36,13 @@ impl Votes {
         references: &[Record],
         index: &Index,
         max_frequency: Option<usize>,
+        radius: usize,
     ) {
-        self.votes.clear();
         self.candidates.clear();
-        self.counts.resize(read.bases().len(), 0);
         self.excluded = 0;
+        self.occurrences = 0;
         self.seedable = false;
+        let mut events = Events::new();
         for strand in Strand::BOTH {
             let query = read.oriented(strand);
             let bases = (0..read.bases().len()).map(|i| query.base(i));
@@ -52,78 +53,82 @@ impl Votes {
                     self.excluded += 1;
                     continue;
                 }
-                for hit in hits {
-                    let len = references[hit.reference].bases().len();
-                    self.votes.push(Vote {
-                        reference: hit.reference,
-                        strand,
-                        start: wrap_sub(hit.position, offset, len),
-                        offset,
-                    });
+                self.occurrences += hits.len();
+                for group in hits.chunk_by(|a, b| a.reference == b.reference) {
+                    let len = references[group[0].reference].bases().len();
+                    add_offset(&mut events, group, strand, offset, len, radius);
                 }
             }
         }
+        candidates(events, &mut self.candidates);
     }
 
-    pub fn hit_count(&self) -> usize {
-        self.votes.len()
-    }
-
-    pub fn rank(&mut self, references: &[Record], radius: usize, keep: usize) -> usize {
-        self.votes.sort_unstable();
-        for votes in self
-            .votes
-            .chunk_by(|a, b| (a.reference, a.strand) == (b.reference, b.strand))
-        {
-            let len = references[votes[0].reference].bases().len();
-            support(votes, len, radius, &mut self.counts, &mut self.candidates);
-        }
+    pub fn rank(&mut self, keep: usize) -> usize {
         self.candidates.sort_unstable_by_key(|c| Reverse(c.support));
-        let total = self.candidates.len();
-        if total > keep {
-            let cutoff = self.candidates[keep - 1].support;
-            self.candidates.retain(|c| c.support >= cutoff);
+        if self.candidates.len() <= keep {
+            return self.candidates.len();
         }
-        total - self.candidates.len()
+        let cutoff = self.candidates[keep - 1].support;
+        self.candidates.partition_point(|c| c.support >= cutoff)
     }
 }
 
-fn support(
-    votes: &[Vote],
+fn add_offset(
+    events: &mut Events,
+    hits: &[Occurrence],
+    strand: Strand,
+    offset: usize,
     len: usize,
     radius: usize,
-    counts: &mut [usize],
-    candidates: &mut Vec<Candidate>,
 ) {
-    let n = votes.len();
-    let radius = radius.min(len / 2) as i128;
-    // Scan the middle copy of the circle, with virtual neighbors on both sides.
-    let position = |i: usize| votes[i % n].start as i128 + (i / n) as i128 * len as i128;
-    let (mut left, mut right, mut distinct) = (0, 0, 0);
-    for group in votes.chunk_by(|a, b| a.start == b.start) {
-        let vote = group[0];
-        let center = vote.start as i128 + len as i128;
-        while right < 3 * n && position(right) <= center + radius {
-            let count = &mut counts[votes[right % n].offset];
-            distinct += usize::from(*count == 0);
-            *count += 1;
-            right += 1;
+    let reference = hits[0].reference;
+    let key = |pos| (reference, strand, pos);
+    let radius = radius.min(len / 2);
+    let mut initial = 1;
+    // One vote per offset everywhere except the uncovered gaps between consecutive hits.
+    let mut previous = hits.last().unwrap().position;
+    for hit in hits {
+        let start = wrap_sub(hit.position, offset, len);
+        events.entry(key(start)).or_default().voted = true;
+        let distance = if previous < hit.position {
+            hit.position - previous
+        } else {
+            len - previous + hit.position
+        };
+        if distance > 2 * radius + 1 {
+            let from = (wrap_sub(previous, offset, len) + radius + 1) % len;
+            let to = wrap_sub(start, radius, len);
+            events.entry(key(from)).or_default().change -= 1;
+            events.entry(key(to)).or_default().change += 1;
+            if from > to {
+                initial = 0;
+            }
         }
-        while left < right && position(left) < center - radius {
-            let count = &mut counts[votes[left % n].offset];
-            *count -= 1;
-            distinct -= usize::from(*count == 0);
-            left += 1;
-        }
-        candidates.push(Candidate {
-            reference: vote.reference,
-            strand: vote.strand,
-            start: vote.start,
-            support: distinct,
-        });
+        previous = hit.position;
     }
-    for i in left..right {
-        counts[votes[i % n].offset] = 0;
+    if initial != 0 {
+        events.entry(key(0)).or_default().change += initial;
+    }
+}
+
+fn candidates(events: Events, output: &mut Vec<Candidate>) {
+    let mut previous = None;
+    let mut support = 0;
+    for ((reference, strand, start), event) in events {
+        if previous != Some((reference, strand)) {
+            previous = Some((reference, strand));
+            support = 0;
+        }
+        support += event.change;
+        if event.voted {
+            debug_assert!(support > 0);
+            output.push(Candidate {
+                reference,
+                strand,
+                start,
+                support: support as usize,
+            });
+        }
     }
 }
 
@@ -133,35 +138,43 @@ mod tests {
 
     #[test]
     fn repeated_offsets_count_once_in_wrapped_windows() {
-        let mut counts = [0; 4];
-        for len in 1..=10 {
-            let votes = (0..len)
-                .flat_map(|start| {
-                    (0..4)
-                        .filter(move |offset| (start + offset) % 3 != 0)
-                        .map(move |offset| Vote {
-                            reference: 0,
-                            strand: Strand::Forward,
-                            start,
-                            offset,
+        for len in 1..=9 {
+            for mask in 1..1 << len {
+                let hits = (0..len)
+                    .filter(|p| mask & (1 << p) != 0)
+                    .map(|position| Occurrence {
+                        reference: 0,
+                        position,
+                    })
+                    .collect::<Vec<_>>();
+                for radius in 0..=len / 2 + 1 {
+                    let mut events = Events::new();
+                    let offsets = [0, 2, len + 1];
+                    for offset in offsets {
+                        add_offset(&mut events, &hits, Strand::Forward, offset, len, radius);
+                    }
+                    let mut actual = Vec::new();
+                    candidates(events, &mut actual);
+                    let expected = (0..len)
+                        .filter_map(|start| {
+                            let distances = offsets.map(|offset| {
+                                hits.iter()
+                                    .map(|hit| {
+                                        let d = start.abs_diff(wrap_sub(hit.position, offset, len));
+                                        d.min(len - d)
+                                    })
+                                    .min()
+                                    .unwrap()
+                            });
+                            distances.contains(&0).then(|| Candidate {
+                                reference: 0,
+                                strand: Strand::Forward,
+                                start,
+                                support: distances.iter().filter(|&&d| d <= radius).count(),
+                            })
                         })
-                })
-                .collect::<Vec<_>>();
-            for radius in 0..=len + 1 {
-                let mut candidates = Vec::new();
-                support(&votes, len, radius, &mut counts, &mut candidates);
-                assert_eq!(counts, [0; 4]);
-                assert_eq!(candidates.len(), len);
-                for c in candidates {
-                    let expected = votes
-                        .iter()
-                        .filter(|vote| {
-                            let d = vote.start.abs_diff(c.start);
-                            d.min(len - d) <= radius
-                        })
-                        .map(|v| v.offset)
-                        .collect::<std::collections::HashSet<_>>();
-                    assert_eq!(c.support, expected.len());
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, expected, "len={len}, mask={mask}, radius={radius}");
                 }
             }
         }

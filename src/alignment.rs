@@ -450,6 +450,41 @@ impl<M: Scoring> Alignment<'_, M> {
         }
     }
 
+    pub fn band_score(
+        &self,
+        candidate: usize,
+        half_width: usize,
+        target: Placement,
+        rows: &mut Rows,
+        budget: &mut Budget,
+    ) -> Result<Option<i64>> {
+        let len = self.reference.bases().len();
+        let origin = wrap_sub(candidate, half_width, len);
+        let first = wrap_sub(target.start, origin, len);
+        let width = 2 * half_width;
+        let m = self.query.read.bases().len();
+        let mut best = None;
+        for start in (first..=width).step_by(len) {
+            let Some(last) = start.checked_add(target.span) else {
+                break;
+            };
+            if !(m..=m + width).contains(&last) {
+                continue;
+            }
+            let window = Window {
+                origin,
+                fixed: Some(start),
+                last,
+                band: Some(half_width),
+            };
+            self.pass(window, rows, Some(budget))?;
+            if let Some(end) = rows.ends.last().filter(|e| e.end == last) {
+                best = best.max(Some(end.path.score));
+            }
+        }
+        Ok(best)
+    }
+
     pub fn cigar(&self, hit: Hit, rows: &mut Rows) -> Result<String> {
         let place = hit.placement;
         let window = match hit.band {
@@ -742,6 +777,34 @@ mod tests {
                                 {
                                     expected.insert((score, start, span));
                                 }
+                            }
+                        }
+                        for start in 0..len {
+                            for span in 1..=limit {
+                                let target = Placement {
+                                    reference: 0,
+                                    strand: Strand::Forward,
+                                    start,
+                                    span,
+                                };
+                                let score = expected
+                                    .iter()
+                                    .filter(|&&(_, s, n)| s == start && n == span)
+                                    .map(|&(score, _, _)| score)
+                                    .max();
+                                assert_eq!(
+                                    alignment
+                                        .band_score(
+                                            candidate,
+                                            h,
+                                            target,
+                                            &mut rows,
+                                            &mut unlimited()
+                                        )
+                                        .unwrap(),
+                                    score,
+                                    "{read:?}, c={candidate}, h={h}, target={target:?}"
+                                );
                             }
                         }
                         if let Some(&(best, _, _)) = expected.last() {
